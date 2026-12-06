@@ -18,6 +18,8 @@ on:
 jobs:
   build-plugin:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,7 +27,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
 
       - name: Resolve plugin metadata
         id: meta
@@ -50,17 +52,17 @@ jobs:
           cd "plugins/${PLUGIN_ID}"
 
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "../../dist/stage/${PLUGIN_ID}" .
-          cp manifest.json icon.svg "../../dist/stage/"
+          cp manifest.json icon.* "../../dist/stage/"
           tar -czf "../../dist/${PLUGIN_ID}-linux-amd64.tar.gz" -C "../../dist/stage" .
           rm -rf ../../dist/stage/*
 
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "../../dist/stage/${PLUGIN_ID}" .
-          cp manifest.json icon.svg "../../dist/stage/"
+          cp manifest.json icon.* "../../dist/stage/"
           tar -czf "../../dist/${PLUGIN_ID}-linux-arm64.tar.gz" -C "../../dist/stage" .
           rm -rf ../../dist/stage/*
 
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o "../../dist/stage/${PLUGIN_ID}.exe" .
-          cp manifest.json icon.svg "../../dist/stage/"
+          cp manifest.json icon.* "../../dist/stage/"
           (cd ../../dist/stage && zip -rq "../${PLUGIN_ID}-windows-amd64.zip" .)
           rm -rf ../../dist/stage
 

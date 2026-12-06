@@ -11,7 +11,7 @@
       "author": "Balburdia Project",
       "category": "music",
       "tags": ["music", "youtube", "audio", "playlist"],
-      "icon_url": "https://raw.githubusercontent.com/balburdia-project/balburdia-plugins/main/plugins/youtube-music/icon.svg",
+      "icon_url": "https://raw.githubusercontent.com/balburdia-project/balburdia-plugins/main/plugins/youtube-music/icon.jpg",
       "manifest_url": "https://raw.githubusercontent.com/balburdia-project/balburdia-plugins/main/plugins/youtube-music/manifest.json",
       "source_path": "plugins/youtube-music",
       "binary_name": "youtube-music",
