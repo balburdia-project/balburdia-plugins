@@ -1,0 +1,23 @@
+# Binarios compilados
+*.exe
+*.dll
+*.so
+*.dylib
+plugins/*/youtube-music
+dist/
+bin/
+
+# Go
+*.test
+*.out
+
+# Cookies / segredos
+cookies.txt
+*.env
+.env*
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

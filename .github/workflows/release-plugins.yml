@@ -1,0 +1,79 @@
+name: Build and Release Balburdia Plugins
+
+on:
+  push:
+    tags:
+      - "*-v*"
+  workflow_dispatch:
+    inputs:
+      plugin_id:
+        description: "Plugin ID inside plugins/ (default: youtube-music)"
+        required: true
+        default: "youtube-music"
+      version:
+        description: "Release version without v prefix (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+jobs:
+  build-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Resolve plugin metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PLUGIN_ID="${{ github.event.inputs.plugin_id }}"
+            VERSION="${{ github.event.inputs.version }}"
+            TAG="${PLUGIN_ID}-v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            PLUGIN_ID="${TAG%-v*}"
+            VERSION="${TAG##*-v}"
+          fi
+          echo "plugin_id=${PLUGIN_ID}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build multi-platform archives
+        run: |
+          PLUGIN_ID="${{ steps.meta.outputs.plugin_id }}"
+          mkdir -p dist/stage
+          cd "plugins/${PLUGIN_ID}"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "../../dist/stage/${PLUGIN_ID}" .
+          cp manifest.json icon.svg "../../dist/stage/"
+          tar -czf "../../dist/${PLUGIN_ID}-linux-amd64.tar.gz" -C "../../dist/stage" .
+          rm -rf ../../dist/stage/*
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "../../dist/stage/${PLUGIN_ID}" .
+          cp manifest.json icon.svg "../../dist/stage/"
+          tar -czf "../../dist/${PLUGIN_ID}-linux-arm64.tar.gz" -C "../../dist/stage" .
+          rm -rf ../../dist/stage/*
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o "../../dist/stage/${PLUGIN_ID}.exe" .
+          cp manifest.json icon.svg "../../dist/stage/"
+          (cd ../../dist/stage && zip -rq "../${PLUGIN_ID}-windows-amd64.zip" .)
+          rm -rf ../../dist/stage
+
+          cd ../../dist
+          sha256sum *.tar.gz *.zip > checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "${{ steps.meta.outputs.plugin_id }} v${{ steps.meta.outputs.version }}"
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+

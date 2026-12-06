@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="noteGrad" x1="32" y1="24" x2="96" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5865F2"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bgGrad)"/>
+  <rect x="3" y="3" width="122" height="122" rx="25" stroke="#5865F2" stroke-opacity="0.35" stroke-width="2"/>
+  <path d="M52 84V37.5C52 34.4 54.1 31.7 57.1 30.9L89.1 22.4C93.2 21.3 97 24.4 97 28.7V74" stroke="url(#noteGrad)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M52 50L97 38" stroke="url(#noteGrad)" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="42" cy="88" r="14" fill="url(#noteGrad)"/>
+  <circle cx="87" cy="78" r="14" fill="url(#noteGrad)"/>
+</svg>
+

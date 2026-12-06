@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-06T21:45:00Z",
+  "plugins": [
+    {
+      "id": "youtube-music",
+      "name": "Balburdia Music",
+      "version": "0.2.7",
+      "description": "Reprodutor de musicas e playlists do YouTube em tempo real com card interativo no canal selecionado, busca por nome ou link e gerenciamento visual da fila.",
+      "description_en": "Real-time YouTube music and playlist player with an interactive channel card, search by name or URL, and visual queue controls.",
+      "author": "Balburdia Project",
+      "category": "music",
+      "tags": ["music", "youtube", "audio", "playlist"],
+      "icon_url": "https://raw.githubusercontent.com/balburdia-project/balburdia-plugins/main/plugins/youtube-music/icon.svg",
+      "manifest_url": "https://raw.githubusercontent.com/balburdia-project/balburdia-plugins/main/plugins/youtube-music/manifest.json",
+      "source_path": "plugins/youtube-music",
+      "binary_name": "youtube-music",
+      "download_urls": {
+        "linux_amd64": {
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.2.7/youtube-music-linux-amd64.tar.gz",
+          "sha256": ""
+        },
+        "linux_arm64": {
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.2.7/youtube-music-linux-arm64.tar.gz",
+          "sha256": ""
+        },
+        "windows_amd64": {
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.2.7/youtube-music-windows-amd64.zip",
+          "sha256": ""
+        }
+      },
+      "config_schema": [
+        {
+          "key": "text_channel_id",
+          "type": "channel_select",
+          "label": "Canal de texto do Music Player",
+          "label_en": "Music Player Text Channel",
+          "description": "O player ficara fixado neste canal e qualquer comando fora dele sera ignorado.",
+          "description_en": "The player card lives in this channel and requests outside it are ignored.",
+          "required": true,
+          "default": ""
+        },
+        {
+          "key": "bot_name",
+          "type": "text",
+          "label": "Nome de exibicao do Bot",
+          "label_en": "Bot Display Name",
+          "description": "Nome exibido nas mensagens e na lista de voz.",
+          "description_en": "Display name shown in chat cards and voice rooms.",
+          "default": "Balburdia Music"
+        },
+        {
+          "key": "bot_avatar_url",
+          "type": "text",
+          "label": "Avatar do Bot (URL opcional)",
+          "label_en": "Bot Avatar URL (Optional)",
+          "description": "Deixe vazio para usar o icone padrao do plugin.",
+          "description_en": "Leave blank to use the default plugin avatar.",
+          "default": ""
+        },
+        {
+          "key": "auto_delete_requests",
+          "type": "boolean",
+          "label": "Apagar mensagens de pedido no canal",
+          "label_en": "Auto-delete request messages",
+          "description": "Mantem o canal limpo apagando o texto apos ler a musica ou playlist pedida.",
+          "description_en": "Keeps the music channel clean by deleting user prompt messages after queuing.",
+          "default": true
+        },
+        {
+          "key": "default_volume",
+          "type": "number",
+          "label": "Volume padrao (%)",
+          "label_en": "Default Volume (%)",
+          "min": 10,
+          "max": 150,
+          "default": 70
+        },
+        {
+          "key": "max_playlist_items",
+          "type": "number",
+          "label": "Limite de musicas por playlist",
+          "label_en": "Max tracks per playlist",
+          "min": 1,
+          "max": 500,
+          "default": 150
+        },
+        {
+          "key": "idle_timeout_seconds",
+          "type": "number",
+          "label": "Sair por inatividade ou sala vazia (segundos)",
+          "label_en": "Idle / empty voice disconnect timeout (seconds)",
+          "description": "Tempo para o bot sair se nao houver musicas ou se todos sairem da chamada.",
+          "description_en": "Seconds before leaving when no music is playing or everyone leaves the voice channel.",
+          "min": 5,
+          "max": 3600,
+          "default": 30
+        },
+        {
+          "key": "youtube_cookies",
+          "type": "textarea",
+          "label": "Cookies do YouTube (opcional - cookies.txt)",
+          "label_en": "YouTube Cookies (optional - cookies.txt)",
+          "description": "Util caso o IP do servidor VPS receba bloqueio anti-bot do YouTube.",
+          "description_en": "Useful if your VPS IP encounters YouTube bot verification prompts.",
+          "default": ""
+        }
+      ]
+    }
+  ]
+}
+

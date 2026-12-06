@@ -1,0 +1,1588 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/rand"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const pluginVersion = "0.2.7"
+
+type PluginConfig struct {
+	TextChannelID      string `json:"text_channel_id"`
+	BotName            string `json:"bot_name"`
+	BotAvatarURL       string `json:"bot_avatar_url"`
+	AutoDeleteRequests bool   `json:"auto_delete_requests"`
+	DefaultVolume      int    `json:"default_volume"`
+	MaxPlaylistItems   int    `json:"max_playlist_items"`
+	IdleTimeoutSeconds int    `json:"idle_timeout_seconds"`
+	YouTubeCookies     string `json:"youtube_cookies"`
+}
+
+type PersistedState struct {
+	PlayerChannelID string `json:"player_channel_id"`
+	PlayerMessageID string `json:"player_message_id"`
+}
+
+type QueueTrack struct {
+	Title         string `json:"title"`
+	Artist        string `json:"artist"`
+	DurationSec   int    `json:"duration_sec"`
+	DurationLabel string `json:"duration_label"`
+	Thumbnail     string `json:"thumbnail"`
+	URL           string `json:"url"`
+	RequestedBy   string `json:"requested_by"`
+}
+
+type BotCardQueueItem struct {
+	Index         int    `json:"index"`
+	Title         string `json:"title"`
+	Artist        string `json:"artist"`
+	DurationLabel string `json:"duration_label"`
+	Thumbnail     string `json:"thumbnail,omitempty"`
+	URL           string `json:"url,omitempty"`
+	RequestedBy   string `json:"requested_by,omitempty"`
+}
+
+type BotCardPayload struct {
+	PluginID          string             `json:"plugin_id"`
+	Kind              string             `json:"kind"`
+	Title             string             `json:"title"`
+	Subtitle          string             `json:"subtitle"`
+	AccentColor       string             `json:"accent_color"`
+	VoiceChannelName  string             `json:"voice_channel_name,omitempty"`
+	IsPlaying         bool               `json:"is_playing"`
+	IsPaused          bool               `json:"is_paused"`
+	Shuffle           bool               `json:"shuffle"`
+	LoopMode          string             `json:"loop_mode"` // "off" | "track" | "queue"
+	Volume            int                `json:"volume"`
+	ElapsedSec        int                `json:"elapsed_sec"`
+	DurationSec       int                `json:"duration_sec"`
+	PositionUpdatedAt int64              `json:"position_updated_at,omitempty"`
+	StatusNote        string             `json:"status_note,omitempty"`
+	NowPlaying        *QueueTrack        `json:"now_playing,omitempty"`
+	Queue             []BotCardQueueItem `json:"queue"`
+	QueuePage         int                `json:"queue_page"`
+	QueueTotalPages   int                `json:"queue_total_pages"`
+	QueueTotal        int                `json:"queue_total"`
+}
+
+type ChatEventPayload struct {
+	ChannelID        string `json:"channel_id"`
+	MessageID        string `json:"message_id"`
+	UserID           string `json:"user_id"`
+	Username         string `json:"username"`
+	DisplayName      string `json:"display_name"`
+	Content          string `json:"content"`
+	VoiceChannelID   string `json:"voice_channel_id"`
+	VoiceChannelName string `json:"voice_channel_name"`
+}
+
+type InteractRequest struct {
+	UserID           string `json:"user_id"`
+	Username         string `json:"username"`
+	DisplayName      string `json:"display_name"`
+	IsAdmin          bool   `json:"is_admin"`
+	VoiceChannelID   string `json:"voice_channel_id"`
+	VoiceChannelName string `json:"voice_channel_name"`
+	ChannelID        string `json:"channel_id"`
+	MessageID        string `json:"message_id"`
+	Action           string `json:"action"`
+	Value            string `json:"value"`
+}
+
+type SearchResultItem struct {
+	Title         string `json:"title"`
+	Artist        string `json:"artist"`
+	DurationLabel string `json:"duration_label"`
+	DurationSec   int    `json:"duration_sec"`
+	Thumbnail     string `json:"thumbnail,omitempty"`
+	URL           string `json:"url"`
+}
+
+type PlayerEngine struct {
+	mu          sync.Mutex
+	apiURL      string
+	pluginID    string
+	pluginToken string
+	botToken    string
+	botUserID   string
+	dataDir     string
+	httpClient  *http.Client
+	voicePlayer *VoicePlayer
+
+	cfg              PluginConfig
+	playerChanID     string
+	playerMsgID      string
+	voiceChannelID   string
+	voiceChannelName string
+	current          *QueueTrack
+	history          []QueueTrack
+	queue            []QueueTrack
+	queuePage        int
+	isPlaying        bool
+	isPaused         bool
+	shuffle          bool
+	loopMode         string
+	volume           int
+	statusNote       string
+
+	playbackCancel    context.CancelFunc
+	playbackGen       uint64
+	elapsedSec        int
+	positionUpdatedAt int64
+	audioFlowing      bool
+	idleTimer         *time.Timer
+	idleGen           uint64
+	emptyRoomTimer    *time.Timer
+	emptyRoomGen      uint64
+}
+
+func defaultConfig() PluginConfig {
+	return PluginConfig{
+		BotName:            "Balburdia Music",
+		AutoDeleteRequests: true,
+		DefaultVolume:      70,
+		MaxPlaylistItems:   150,
+		IdleTimeoutSeconds: 30,
+	}
+}
+
+func newPlayerEngine() *PlayerEngine {
+	apiURL := strings.TrimRight(os.Getenv("BALBURDIA_API_URL"), "/")
+	if apiURL == "" {
+		apiURL = "http://127.0.0.1:8080"
+	}
+	pluginID := strings.TrimSpace(os.Getenv("BALBURDIA_PLUGIN_ID"))
+	if pluginID == "" {
+		pluginID = "youtube-music"
+	}
+	dataDir := strings.TrimSpace(os.Getenv("BALBURDIA_DATA_DIR"))
+	if dataDir == "" {
+		dataDir = "."
+	}
+	_ = os.MkdirAll(dataDir, 0755)
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: strings.HasPrefix(apiURL, "https://127.0.0.1") || strings.HasPrefix(apiURL, "https://localhost")},
+	}
+
+	eng := &PlayerEngine{
+		apiURL:      apiURL,
+		pluginID:    pluginID,
+		pluginToken: os.Getenv("BALBURDIA_PLUGIN_TOKEN"),
+		botToken:    os.Getenv("BALBURDIA_BOT_TOKEN"),
+		botUserID:   os.Getenv("BALBURDIA_BOT_USER_ID"),
+		dataDir:     dataDir,
+		httpClient:  &http.Client{Timeout: 8 * time.Second, Transport: transport},
+		cfg:         defaultConfig(),
+		loopMode:    "off",
+		volume:      70,
+		queuePage:   1,
+	}
+	eng.voicePlayer = newVoicePlayer(
+		apiURL,
+		eng.botToken,
+		eng.botUserID,
+		eng.cookiesFilePath,
+		eng.findYTDLP,
+		eng.handleRoomOccupancyChange,
+	)
+
+	if rawCfg := strings.TrimSpace(os.Getenv("BALBURDIA_CONFIG_JSON")); rawCfg != "" && rawCfg != "{}" {
+		eng.applyConfigRaw([]byte(rawCfg))
+	}
+	eng.loadState()
+	return eng
+}
+
+func (e *PlayerEngine) stateFilePath() string {
+	return filepath.Join(e.dataDir, "state.json")
+}
+
+func (e *PlayerEngine) cookiesFilePath() string {
+	return filepath.Join(e.dataDir, "cookies.txt")
+}
+
+func (e *PlayerEngine) loadState() {
+	data, err := os.ReadFile(e.stateFilePath())
+	if err != nil {
+		return
+	}
+	var st PersistedState
+	if json.Unmarshal(data, &st) == nil {
+		e.playerChanID = strings.TrimSpace(st.PlayerChannelID)
+		e.playerMsgID = strings.TrimSpace(st.PlayerMessageID)
+	}
+}
+
+func (e *PlayerEngine) saveStateLocked() {
+	data, err := json.MarshalIndent(PersistedState{
+		PlayerChannelID: e.playerChanID,
+		PlayerMessageID: e.playerMsgID,
+	}, "", "  ")
+	if err == nil {
+		_ = os.WriteFile(e.stateFilePath(), data, 0600)
+	}
+}
+
+func (e *PlayerEngine) applyConfigRaw(raw []byte) {
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	cfg := defaultConfig()
+	if v, ok := m["text_channel_id"].(string); ok {
+		cfg.TextChannelID = strings.TrimSpace(v)
+	}
+	if v, ok := m["bot_name"].(string); ok && strings.TrimSpace(v) != "" {
+		cfg.BotName = strings.TrimSpace(v)
+	}
+	if v, ok := m["bot_avatar_url"].(string); ok {
+		cfg.BotAvatarURL = strings.TrimSpace(v)
+	}
+	if v, ok := m["auto_delete_requests"].(bool); ok {
+		cfg.AutoDeleteRequests = v
+	}
+	if v, ok := m["default_volume"].(float64); ok && v >= 10 && v <= 150 {
+		cfg.DefaultVolume = int(v)
+	}
+	if v, ok := m["max_playlist_items"].(float64); ok && v >= 1 && v <= 500 {
+		cfg.MaxPlaylistItems = int(v)
+	}
+	if v, ok := m["idle_timeout_seconds"].(float64); ok && v >= 5 && v <= 3600 {
+		cfg.IdleTimeoutSeconds = int(v)
+	}
+	if v, ok := m["youtube_cookies"].(string); ok {
+		cfg.YouTubeCookies = v
+	}
+
+	e.mu.Lock()
+	oldChan := e.cfg.TextChannelID
+	e.cfg = cfg
+	if e.volume == 0 || !e.isPlaying {
+		e.volume = cfg.DefaultVolume
+	}
+	if cfg.TextChannelID != oldChan && cfg.TextChannelID != "" {
+		if e.playerChanID != cfg.TextChannelID {
+			e.playerMsgID = ""
+		}
+	}
+	curVol := e.volume
+	e.mu.Unlock()
+	if e.voicePlayer != nil {
+		e.voicePlayer.SetVolume(curVol)
+	}
+
+	if strings.TrimSpace(cfg.YouTubeCookies) != "" {
+		_ = os.WriteFile(e.cookiesFilePath(), []byte(cfg.YouTubeCookies), 0600)
+	} else {
+		_ = os.Remove(e.cookiesFilePath())
+	}
+}
+
+func formatDuration(sec int) string {
+	if sec <= 0 {
+		return "00:00"
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+func (e *PlayerEngine) buildCardJSONLocked() string {
+	const pageSize = 8
+	total := len(e.queue)
+	totalPages := 1
+	if total > 0 {
+		totalPages = (total + pageSize - 1) / pageSize
+	}
+	if e.queuePage < 1 {
+		e.queuePage = 1
+	}
+	if e.queuePage > totalPages {
+		e.queuePage = totalPages
+	}
+	start := (e.queuePage - 1) * pageSize
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	visibleQueue := make([]BotCardQueueItem, 0, max(0, end-start))
+	for i := start; i < end; i++ {
+		tr := e.queue[i]
+		visibleQueue = append(visibleQueue, BotCardQueueItem{
+			Index:         i,
+			Title:         tr.Title,
+			Artist:        tr.Artist,
+			DurationLabel: tr.DurationLabel,
+			Thumbnail:     tr.Thumbnail,
+			URL:           tr.URL,
+			RequestedBy:   tr.RequestedBy,
+		})
+	}
+
+	voiceLabel := e.voiceChannelName
+	if voiceLabel == "" && e.voiceChannelID != "" {
+		voiceLabel = e.voiceChannelID
+	}
+
+	durationSec := 0
+	if e.current != nil {
+		durationSec = e.current.DurationSec
+	}
+	posUpdatedAt := int64(0)
+	if e.current != nil && e.audioFlowing && e.isPlaying && !e.isPaused {
+		posUpdatedAt = e.positionUpdatedAt
+	}
+
+	card := BotCardPayload{
+		PluginID:          e.pluginID,
+		Kind:              "music_player",
+		Title:             "Music Player",
+		Subtitle:          "Entre em um canal de voz e envie o nome ou link de uma musica ou playlist.",
+		AccentColor:       "#5865f2",
+		VoiceChannelName:  voiceLabel,
+		IsPlaying:         e.isPlaying,
+		IsPaused:          e.isPaused,
+		Shuffle:           e.shuffle,
+		LoopMode:          e.loopMode,
+		Volume:            e.volume,
+		ElapsedSec:        e.elapsedSec,
+		DurationSec:       durationSec,
+		PositionUpdatedAt: posUpdatedAt,
+		StatusNote:        e.statusNote,
+		NowPlaying:        e.current,
+		Queue:             visibleQueue,
+		QueuePage:         e.queuePage,
+		QueueTotalPages:   totalPages,
+		QueueTotal:        total,
+	}
+	b, _ := json.Marshal(card)
+	return string(b)
+}
+
+func (e *PlayerEngine) syncPlayerMessage() error {
+	e.mu.Lock()
+	channelID := e.cfg.TextChannelID
+	if channelID == "" {
+		e.mu.Unlock()
+		return nil
+	}
+	msgID := e.playerMsgID
+	sameChannel := e.playerChanID == channelID
+	cardJSON := e.buildCardJSONLocked()
+	e.mu.Unlock()
+
+	if msgID != "" && sameChannel {
+		updated, status, err := e.updateMessage(msgID, "Music Player", cardJSON)
+		if err == nil && updated {
+			return nil
+		}
+		if status != http.StatusNotFound && err != nil {
+			log.Printf("[youtube-music] Aviso ao editar card (%d): %v", status, err)
+		}
+	}
+
+	newID, err := e.postMessage(channelID, "Music Player", cardJSON)
+	if err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	e.playerChanID = channelID
+	e.playerMsgID = newID
+	e.saveStateLocked()
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *PlayerEngine) postMessage(channelID, content, botCard string) (string, error) {
+	bodyBytes, _ := json.Marshal(map[string]interface{}{
+		"content":  content,
+		"bot_card": botCard,
+	})
+	endpoint := fmt.Sprintf("%s/api/messages?channel_id=%s", e.apiURL, url.QueryEscape(channelID))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+e.botToken)
+
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("POST /api/messages status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	return parsed.ID, nil
+}
+
+func (e *PlayerEngine) updateMessage(messageID, content, botCard string) (bool, int, error) {
+	bodyBytes, _ := json.Marshal(map[string]interface{}{
+		"id":       messageID,
+		"content":  content,
+		"bot_card": botCard,
+	})
+	endpoint := fmt.Sprintf("%s/api/messages", e.apiURL)
+	req, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return false, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+e.botToken)
+
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return false, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return true, resp.StatusCode, nil
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	return false, resp.StatusCode, fmt.Errorf("%s", strings.TrimSpace(string(raw)))
+}
+
+func (e *PlayerEngine) deleteMessage(messageID string) {
+	if strings.TrimSpace(messageID) == "" {
+		return
+	}
+	endpoint := fmt.Sprintf("%s/api/messages?id=%s", e.apiURL, url.QueryEscape(messageID))
+	req, err := http.NewRequest(http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+e.botToken)
+	resp, err := e.httpClient.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func (e *PlayerEngine) findYTDLP() string {
+	binName := "yt-dlp"
+	if runtime.GOOS == "windows" {
+		binName = "yt-dlp.exe"
+	}
+	localBin := filepath.Join(e.dataDir, "bin", binName)
+	if info, err := os.Stat(localBin); err == nil && !info.IsDir() {
+		return localBin
+	}
+	if p, err := exec.LookPath("yt-dlp"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// isStandaloneYouTubePlaylistID returns true for playlist prefixes that resolve
+// cleanly via /playlist?list=<id> (PL, OLAK, UU, etc.), and false for Mix/Radio IDs
+// (RD, UL, TL) which must stay on /watch?v=...&list=... for yt-dlp to expand them.
+func isStandaloneYouTubePlaylistID(listID string) bool {
+	trimmed := strings.TrimSpace(listID)
+	if trimmed == "" {
+		return false
+	}
+	upper := strings.ToUpper(trimmed)
+	for _, mixPrefix := range []string{"RD", "UL", "TL"} {
+		if strings.HasPrefix(upper, mixPrefix) {
+			return false
+		}
+	}
+	for _, realPrefix := range []string{"PL", "OLAK", "UU", "FL", "LL", "EC", "EL", "CL"} {
+		if strings.HasPrefix(upper, realPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyYouTubeTarget normalizes a user prompt or URL and determines whether yt-dlp
+// should expand a playlist/mix (any link with list= or /playlist) or a single track.
+func classifyYouTubeTarget(raw string) (target string, isURL bool, isExplicitPlaylist bool, listID string) {
+	trimmed := strings.TrimSpace(raw)
+	lowerTrimmed := strings.ToLower(trimmed)
+	isURL = strings.HasPrefix(lowerTrimmed, "http://") || strings.HasPrefix(lowerTrimmed, "https://")
+	if !isURL {
+		return "ytsearch1:" + trimmed, false, false, ""
+	}
+
+	target = trimmed
+	parsedURL, parseErr := url.Parse(trimmed)
+	if parseErr != nil {
+		return target, true, false, ""
+	}
+
+	q := parsedURL.Query()
+	lowerHost := strings.ToLower(parsedURL.Hostname())
+	lowerPath := strings.ToLower(parsedURL.Path)
+	isYouTubeHost := strings.Contains(lowerHost, "youtube.com") || strings.Contains(lowerHost, "youtu.be")
+	hasPlaylistPath := strings.Contains(lowerPath, "/playlist")
+	listID = strings.TrimSpace(q.Get("list"))
+	hasListParam := listID != ""
+	isExplicitPlaylist = hasPlaylistPath || hasListParam
+
+	if isExplicitPlaylist && isYouTubeHost && hasListParam {
+		if isStandaloneYouTubePlaylistID(listID) {
+			target = "https://www.youtube.com/playlist?list=" + url.QueryEscape(listID)
+		} else {
+			target = trimmed
+		}
+	} else if !isExplicitPlaylist && isYouTubeHost {
+		q.Del("list")
+		q.Del("index")
+		q.Del("start_radio")
+		q.Del("pp")
+		parsedURL.RawQuery = q.Encode()
+		target = parsedURL.String()
+	}
+
+	return target, true, isExplicitPlaylist, listID
+}
+
+func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([]QueueTrack, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, fmt.Errorf("consulta vazia")
+	}
+
+	ytdlpPath := e.findYTDLP()
+	if ytdlpPath == "" {
+		return nil, fmt.Errorf("yt-dlp nao encontrado no servidor")
+	}
+
+	target, isURL, isExplicitPlaylist, listID := classifyYouTubeTarget(trimmed)
+
+	args := []string{
+		"--dump-single-json",
+		"--no-warnings",
+	}
+	if isExplicitPlaylist {
+		log.Printf("[youtube-music] [resolve] Playlist/Mix detectado (list=%s, max=%d)", listID, max(1, maxItems))
+		args = append(args, "--yes-playlist", "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
+	} else if isURL {
+		args = append(args, "--no-playlist", "--playlist-items", "1")
+	} else {
+		args = append(args, "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
+	}
+	if info, err := os.Stat(e.cookiesFilePath()); err == nil && !info.IsDir() {
+		args = append(args, "--cookies", e.cookiesFilePath())
+	}
+	args = append(args, target)
+
+	var stderrBuf bytes.Buffer
+	cmd := exec.Command(ytdlpPath, args...)
+	cmd.Stderr = &stderrBuf
+	out, err := cmd.Output()
+	if err != nil {
+		errText := strings.TrimSpace(stderrBuf.String())
+		if len(errText) > 220 {
+			errText = errText[:220] + "..."
+		}
+		if errText != "" {
+			log.Printf("[youtube-music] [resolve] Erro yt-dlp (%s): %v | stderr: %s", target, err, errText)
+			return nil, fmt.Errorf("falha ao consultar yt-dlp: %w (%s)", err, errText)
+		}
+		log.Printf("[youtube-music] [resolve] Erro yt-dlp (%s): %v", target, err)
+		return nil, fmt.Errorf("falha ao consultar yt-dlp: %w", err)
+	}
+
+	type rawThumb struct {
+		URL string `json:"url"`
+	}
+	type rawEntry struct {
+		ID         string     `json:"id"`
+		Title      string     `json:"title"`
+		Uploader   string     `json:"uploader"`
+		Channel    string     `json:"channel"`
+		Duration   float64    `json:"duration"`
+		WebpageURL string     `json:"webpage_url"`
+		URL        string     `json:"url"`
+		Thumbnail  string     `json:"thumbnail"`
+		Thumbnails []rawThumb `json:"thumbnails"`
+	}
+	type rawDump struct {
+		ID         string     `json:"id"`
+		Title      string     `json:"title"`
+		Uploader   string     `json:"uploader"`
+		Channel    string     `json:"channel"`
+		Duration   float64    `json:"duration"`
+		WebpageURL string     `json:"webpage_url"`
+		Thumbnail  string     `json:"thumbnail"`
+		Thumbnails []rawThumb `json:"thumbnails"`
+		Entries    []rawEntry `json:"entries"`
+	}
+
+	var parsed rawDump
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, err
+	}
+
+	pickThumb := func(id, finalURL, direct string, thumbs []rawThumb) string {
+		if t := strings.TrimSpace(direct); t != "" {
+			return t
+		}
+		for i := len(thumbs) - 1; i >= 0; i-- {
+			if u := strings.TrimSpace(thumbs[i].URL); u != "" {
+				return u
+			}
+		}
+		lowerURL := strings.ToLower(finalURL)
+		if id != "" && (strings.Contains(lowerURL, "youtube.com") || strings.Contains(lowerURL, "youtu.be")) {
+			return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
+		}
+		return ""
+	}
+
+	toTrack := func(id, title, uploader, channel, webpageURL, rawURL, thumb string, thumbs []rawThumb, dur float64) QueueTrack {
+		artist := strings.TrimSpace(channel)
+		if artist == "" {
+			artist = strings.TrimSpace(uploader)
+		}
+		if artist == "" {
+			artist = "YouTube"
+		}
+		finalURL := strings.TrimSpace(webpageURL)
+		if finalURL == "" {
+			finalURL = strings.TrimSpace(rawURL)
+		}
+		if finalURL != "" && !strings.HasPrefix(finalURL, "http") && id != "" {
+			finalURL = "https://www.youtube.com/watch?v=" + id
+		}
+		durInt := int(dur)
+		return QueueTrack{
+			Title:         strings.TrimSpace(title),
+			Artist:        artist,
+			DurationSec:   durInt,
+			DurationLabel: formatDuration(durInt),
+			Thumbnail:     pickThumb(id, finalURL, thumb, thumbs),
+			URL:           finalURL,
+			RequestedBy:   requestedBy,
+		}
+	}
+
+	if len(parsed.Entries) > 0 {
+		effectiveMax := maxItems
+		if isURL && !isExplicitPlaylist {
+			effectiveMax = 1
+		}
+		tracks := make([]QueueTrack, 0, len(parsed.Entries))
+		for _, ent := range parsed.Entries {
+			if strings.TrimSpace(ent.Title) == "" || ent.Title == "[Deleted video]" || ent.Title == "[Private video]" || ent.Title == "[Unavailable video]" {
+				continue
+			}
+			tracks = append(tracks, toTrack(ent.ID, ent.Title, ent.Uploader, ent.Channel, ent.WebpageURL, ent.URL, ent.Thumbnail, ent.Thumbnails, ent.Duration))
+			if len(tracks) >= effectiveMax {
+				break
+			}
+		}
+		if len(tracks) == 0 {
+			return nil, fmt.Errorf("nenhuma faixa disponivel encontrada")
+		}
+		return tracks, nil
+	}
+
+	if strings.TrimSpace(parsed.Title) == "" {
+		return nil, fmt.Errorf("nao foi possivel extrair dados da faixa")
+	}
+	return []QueueTrack{
+		toTrack(parsed.ID, parsed.Title, parsed.Uploader, parsed.Channel, parsed.WebpageURL, target, parsed.Thumbnail, parsed.Thumbnails, parsed.Duration),
+	}, nil
+}
+
+func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, fmt.Errorf("digite o nome ou link da musica")
+	}
+	ytdlpPath := e.findYTDLP()
+	isURL := strings.HasPrefix(strings.ToLower(trimmed), "http://") || strings.HasPrefix(strings.ToLower(trimmed), "https://")
+	if ytdlpPath == "" {
+		return nil, fmt.Errorf("yt-dlp nao encontrado no servidor")
+	}
+
+	target := trimmed
+	if !isURL {
+		target = "ytsearch5:" + trimmed
+	}
+
+	args := []string{"--flat-playlist", "--dump-single-json", "--no-warnings", "--playlist-end", "5"}
+	if info, err := os.Stat(e.cookiesFilePath()); err == nil && !info.IsDir() {
+		args = append(args, "--cookies", e.cookiesFilePath())
+	}
+	args = append(args, target)
+
+	out, err := exec.Command(ytdlpPath, args...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("erro na busca: %w", err)
+	}
+
+	var parsed struct {
+		ID         string  `json:"id"`
+		Title      string  `json:"title"`
+		Uploader   string  `json:"uploader"`
+		Channel    string  `json:"channel"`
+		Duration   float64 `json:"duration"`
+		WebpageURL string  `json:"webpage_url"`
+		Thumbnail  string  `json:"thumbnail"`
+		Entries    []struct {
+			ID         string  `json:"id"`
+			Title      string  `json:"title"`
+			Uploader   string  `json:"uploader"`
+			Channel    string  `json:"channel"`
+			Duration   float64 `json:"duration"`
+			WebpageURL string  `json:"webpage_url"`
+			URL        string  `json:"url"`
+			Thumbnail  string  `json:"thumbnail"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, err
+	}
+
+	results := make([]SearchResultItem, 0, 5)
+	if len(parsed.Entries) > 0 {
+		for _, ent := range parsed.Entries {
+			if strings.TrimSpace(ent.Title) == "" {
+				continue
+			}
+			u := strings.TrimSpace(ent.WebpageURL)
+			if u == "" {
+				u = strings.TrimSpace(ent.URL)
+			}
+			if u != "" && !strings.HasPrefix(u, "http") && ent.ID != "" {
+				u = "https://www.youtube.com/watch?v=" + ent.ID
+			}
+			artist := ent.Channel
+			if artist == "" {
+				artist = ent.Uploader
+			}
+			results = append(results, SearchResultItem{
+				Title:         ent.Title,
+				Artist:        artist,
+				DurationLabel: formatDuration(int(ent.Duration)),
+				DurationSec:   int(ent.Duration),
+				Thumbnail:     ent.Thumbnail,
+				URL:           u,
+			})
+		}
+	} else if parsed.Title != "" {
+		artist := parsed.Channel
+		if artist == "" {
+			artist = parsed.Uploader
+		}
+		u := parsed.WebpageURL
+		if u == "" {
+			u = target
+		}
+		results = append(results, SearchResultItem{
+			Title:         parsed.Title,
+			Artist:        artist,
+			DurationLabel: formatDuration(int(parsed.Duration)),
+			DurationSec:   int(parsed.Duration),
+			Thumbnail:     parsed.Thumbnail,
+			URL:           u,
+		})
+	}
+	return results, nil
+}
+
+func (e *PlayerEngine) getTimeoutSecondsLocked() int {
+	secs := e.cfg.IdleTimeoutSeconds
+	if secs < 5 {
+		secs = 30
+	}
+	return secs
+}
+
+func (e *PlayerEngine) cancelIdleTimerLocked() {
+	if e.idleTimer != nil {
+		e.idleTimer.Stop()
+		e.idleTimer = nil
+	}
+	e.idleGen++
+}
+
+func (e *PlayerEngine) cancelEmptyRoomTimerLocked() {
+	if e.emptyRoomTimer != nil {
+		e.emptyRoomTimer.Stop()
+		e.emptyRoomTimer = nil
+	}
+	e.emptyRoomGen++
+}
+
+func (e *PlayerEngine) scheduleIdleDisconnectLocked() {
+	e.cancelIdleTimerLocked()
+	secs := e.getTimeoutSecondsLocked()
+	e.idleGen++
+	gen := e.idleGen
+	e.idleTimer = time.AfterFunc(time.Duration(secs)*time.Second, func() {
+		e.mu.Lock()
+		stillIdle := e.idleGen == gen && e.current == nil && !e.isPlaying && e.voiceChannelID != ""
+		if stillIdle {
+			e.idleTimer = nil
+			e.cancelEmptyRoomTimerLocked()
+			e.voiceChannelID = ""
+			e.voiceChannelName = ""
+			e.statusNote = fmt.Sprintf("Desconectado apos %ds sem musicas na fila.", secs)
+		}
+		e.mu.Unlock()
+		if stillIdle {
+			log.Printf("[youtube-music] [voice] Desconectando por inatividade (%ds sem musicas)", secs)
+			e.voicePlayer.Disconnect()
+			_ = e.syncPlayerMessage()
+		}
+	})
+}
+
+func (e *PlayerEngine) scheduleEmptyRoomDisconnectLocked() {
+	if e.emptyRoomTimer != nil {
+		return
+	}
+	secs := e.getTimeoutSecondsLocked()
+	e.emptyRoomGen++
+	gen := e.emptyRoomGen
+	log.Printf("[youtube-music] [voice] Sala vazia - desconectando em %ds", secs)
+	e.emptyRoomTimer = time.AfterFunc(time.Duration(secs)*time.Second, func() {
+		e.mu.Lock()
+		shouldLeave := e.emptyRoomGen == gen && e.voiceChannelID != ""
+		if shouldLeave {
+			e.emptyRoomTimer = nil
+			e.cancelIdleTimerLocked()
+			e.stopPlaybackLocked()
+			e.current = nil
+			e.queue = nil
+			e.history = nil
+			e.isPlaying = false
+			e.isPaused = false
+			e.queuePage = 1
+			e.voiceChannelID = ""
+			e.voiceChannelName = ""
+			e.statusNote = fmt.Sprintf("Sala de voz vazia por %ds. Bot desconectado.", secs)
+		}
+		e.mu.Unlock()
+		if shouldLeave {
+			log.Printf("[youtube-music] [voice] Sala permaneceu vazia por %ds - bot desconectado", secs)
+			e.voicePlayer.Disconnect()
+			_ = e.syncPlayerMessage()
+		}
+	})
+}
+
+func (e *PlayerEngine) stopPlaybackLocked() {
+	if e.playbackCancel != nil {
+		e.playbackCancel()
+		e.playbackCancel = nil
+	}
+	e.playbackGen++
+	e.elapsedSec = 0
+	e.positionUpdatedAt = 0
+	e.audioFlowing = false
+}
+
+func (e *PlayerEngine) startCurrentTrackLocked(startSec int) {
+	e.cancelIdleTimerLocked()
+	e.stopPlaybackLocked()
+	if e.current == nil || e.voiceChannelID == "" {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	e.playbackCancel = cancel
+	e.playbackGen++
+	gen := e.playbackGen
+	e.elapsedSec = startSec
+	e.positionUpdatedAt = 0
+	e.audioFlowing = false
+	e.isPlaying = true
+	e.isPaused = false
+
+	track := *e.current
+	voiceID := e.voiceChannelID
+	voiceName := e.voiceChannelName
+	vol := e.volume
+
+	go e.runPlaybackWorker(ctx, gen, track, voiceID, voiceName, vol, startSec)
+}
+
+func (e *PlayerEngine) runPlaybackWorker(
+	ctx context.Context,
+	gen uint64,
+	track QueueTrack,
+	voiceID, voiceName string,
+	volumePercent, startSec int,
+) {
+	log.Printf("[youtube-music] [player] Tocando %q (%s) inicio=%s vol=%d%% sala=%q", track.Title, track.DurationLabel, formatDuration(startSec), volumePercent, voiceName)
+	if err := e.voicePlayer.EnsureConnected(voiceID, voiceName); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("[youtube-music] Erro ao entrar na sala de voz %s: %v", voiceID, err)
+		e.mu.Lock()
+		if e.playbackGen == gen {
+			e.statusNote = fmt.Sprintf("Erro ao entrar na sala de voz: %v", err)
+			e.isPlaying = false
+			e.current = nil
+			e.voiceChannelID = ""
+			e.voiceChannelName = ""
+			e.stopPlaybackLocked()
+		}
+		e.mu.Unlock()
+		e.voicePlayer.Disconnect()
+		_ = e.syncPlayerMessage()
+		return
+	}
+
+	finishedNormally, err := e.voicePlayer.PlayStream(
+		ctx,
+		track.URL,
+		volumePercent,
+		startSec,
+		func() bool {
+			e.mu.Lock()
+			paused := e.isPaused
+			e.mu.Unlock()
+			return paused
+		},
+		func(sec int) {
+			shouldSync := false
+			e.mu.Lock()
+			if e.playbackGen == gen {
+				e.elapsedSec = sec
+				e.positionUpdatedAt = time.Now().UnixMilli()
+				if !e.audioFlowing {
+					e.audioFlowing = true
+					shouldSync = true
+				}
+			}
+			e.mu.Unlock()
+			if shouldSync {
+				go func() {
+					_ = e.syncPlayerMessage()
+				}()
+			}
+		},
+	)
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	e.mu.Lock()
+	if e.playbackGen != gen {
+		e.mu.Unlock()
+		return
+	}
+
+	if err != nil {
+		log.Printf("[youtube-music] Erro ao tocar '%s': %v", track.Title, err)
+		e.statusNote = fmt.Sprintf("Falha ao reproduzir '%s': %v", track.Title, err)
+	}
+
+	if finishedNormally || err != nil {
+		if e.current != nil {
+			if e.loopMode == "track" && err == nil {
+				log.Printf("[youtube-music] [player] Repetindo faixa %q (loop=track)", e.current.Title)
+				e.statusNote = "Repetindo faixa atual"
+				e.startCurrentTrackLocked(0)
+				e.mu.Unlock()
+				_ = e.syncPlayerMessage()
+				return
+			}
+			if e.loopMode == "queue" {
+				e.queue = append(e.queue, *e.current)
+			}
+			e.history = append(e.history, *e.current)
+		}
+
+		if len(e.queue) > 0 {
+			nextTr := e.queue[0]
+			e.queue = e.queue[1:]
+			e.current = &nextTr
+			e.statusNote = "Tocando agora: " + nextTr.Title
+			log.Printf("[youtube-music] [player] Avancando para proxima da fila: %q (%d restante(s))", nextTr.Title, len(e.queue))
+			e.startCurrentTrackLocked(0)
+		} else {
+			e.current = nil
+			e.isPlaying = false
+			e.isPaused = false
+			e.stopPlaybackLocked()
+			if err == nil {
+				e.statusNote = "Fila encerrada."
+				log.Printf("[youtube-music] [player] Faixa %q finalizada - fila vazia", track.Title)
+			}
+			e.scheduleIdleDisconnectLocked()
+		}
+	}
+	e.mu.Unlock()
+	_ = e.syncPlayerMessage()
+}
+
+func (e *PlayerEngine) handleRoomOccupancyChange(botPresent bool, humanCount int) {
+	e.mu.Lock()
+	if e.voiceChannelID == "" {
+		e.mu.Unlock()
+		return
+	}
+	if !botPresent {
+		e.cancelIdleTimerLocked()
+		e.cancelEmptyRoomTimerLocked()
+		e.stopPlaybackLocked()
+		e.current = nil
+		e.queue = nil
+		e.history = nil
+		e.isPlaying = false
+		e.isPaused = false
+		e.queuePage = 1
+		e.voiceChannelID = ""
+		e.voiceChannelName = ""
+		e.statusNote = "Bot desconectado da sala de voz."
+		e.mu.Unlock()
+
+		e.voicePlayer.Disconnect()
+		_ = e.syncPlayerMessage()
+		return
+	}
+	if humanCount > 0 {
+		if e.emptyRoomTimer != nil {
+			log.Printf("[youtube-music] [voice] Usuario presente na sala (%d humano(s)) - timer cancelado", humanCount)
+		}
+		e.cancelEmptyRoomTimerLocked()
+		e.mu.Unlock()
+		return
+	}
+	e.scheduleEmptyRoomDisconnectLocked()
+	e.mu.Unlock()
+}
+
+func (e *PlayerEngine) enqueueTracks(tracks []QueueTrack, voiceChannelID, voiceChannelName string) (int, bool) {
+	e.mu.Lock()
+	e.cancelIdleTimerLocked()
+	e.cancelEmptyRoomTimerLocked()
+	e.voiceChannelID = voiceChannelID
+	if voiceChannelName != "" {
+		e.voiceChannelName = voiceChannelName
+	}
+	startedNew := false
+	for _, tr := range tracks {
+		if e.current == nil {
+			copyTr := tr
+			e.current = &copyTr
+			startedNew = true
+		} else {
+			e.queue = append(e.queue, tr)
+		}
+	}
+	count := len(tracks)
+	if startedNew && e.current != nil {
+		if count > 1 {
+			e.statusNote = fmt.Sprintf("Playlist carregada (%d faixas). Tocando: %s", count, e.current.Title)
+		} else {
+			e.statusNote = "Conectando e tocando: " + e.current.Title
+		}
+		e.startCurrentTrackLocked(0)
+	} else {
+		e.statusNote = fmt.Sprintf("%d faixa(s) adicionada(s) na fila.", count)
+	}
+	e.mu.Unlock()
+	return count, startedNew
+}
+
+func (e *PlayerEngine) handleChatEvent(ev ChatEventPayload) {
+	e.mu.Lock()
+	targetChan := e.cfg.TextChannelID
+	autoDelete := e.cfg.AutoDeleteRequests
+	maxPlaylist := e.cfg.MaxPlaylistItems
+	curVoiceID := e.voiceChannelID
+	e.mu.Unlock()
+
+	if targetChan == "" || ev.ChannelID != targetChan {
+		return
+	}
+	if ev.UserID == e.botUserID {
+		return
+	}
+
+	prompt := strings.TrimSpace(ev.Content)
+	if autoDelete {
+		go e.deleteMessage(ev.MessageID)
+	}
+	if prompt == "" {
+		return
+	}
+
+	// Mandatory check: requester MUST be connected to a voice channel on this server
+	if strings.TrimSpace(ev.VoiceChannelID) == "" {
+		log.Printf("[youtube-music] [chat] Pedido ignorado de %s (%s): usuario fora de canal de voz", ev.Username, prompt)
+		e.mu.Lock()
+		e.statusNote = "Entre em um canal de voz antes de pedir uma musica ou playlist."
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return
+	}
+	if curVoiceID != "" && curVoiceID != ev.VoiceChannelID {
+		e.mu.Lock()
+		e.statusNote = fmt.Sprintf("O bot ja esta tocando em outra sala (%s).", e.voiceChannelName)
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return
+	}
+
+	reqBy := ev.DisplayName
+	if reqBy == "" {
+		reqBy = ev.Username
+	}
+	log.Printf("[youtube-music] [chat] Pedido de %s (voz=%q): %q", reqBy, ev.VoiceChannelName, prompt)
+	tracks, err := e.resolveTracks(prompt, reqBy, maxPlaylist)
+	if err != nil {
+		log.Printf("[youtube-music] [chat] Erro ao resolver pedido %q: %v", prompt, err)
+		e.mu.Lock()
+		e.statusNote = fmt.Sprintf("Nao foi possivel carregar '%s': %v", prompt, err)
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return
+	}
+
+	added, _ := e.enqueueTracks(tracks, ev.VoiceChannelID, ev.VoiceChannelName)
+	log.Printf("[youtube-music] [chat] %d faixa(s) adicionada(s) por %s", added, reqBy)
+	if err := e.syncPlayerMessage(); err != nil {
+		log.Printf("[youtube-music] Erro ao atualizar player no canal: %v", err)
+	}
+}
+
+func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{} {
+	e.mu.Lock()
+	targetChan := e.cfg.TextChannelID
+	maxPlaylist := e.cfg.MaxPlaylistItems
+	curVoiceID := e.voiceChannelID
+	e.mu.Unlock()
+
+	if targetChan != "" && req.ChannelID != "" && req.ChannelID != targetChan {
+		return map[string]interface{}{"ok": false, "error": "Interacao fora do canal configurado para o player."}
+	}
+
+	reqBy := req.DisplayName
+	if reqBy == "" {
+		reqBy = req.Username
+	}
+
+	// Search just lists results without altering voice/queue; every playback/queue action requires voice
+	if req.Action == "search" {
+		items, err := e.searchTracks(req.Value)
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}
+		}
+		return map[string]interface{}{"ok": true, "search_results": items}
+	}
+
+	if strings.TrimSpace(req.VoiceChannelID) == "" {
+		if req.Action != "stop" || !req.IsAdmin {
+			return map[string]interface{}{"ok": false, "error": "Voce precisa estar em um canal de voz para usar o player."}
+		}
+	}
+	if curVoiceID != "" && req.VoiceChannelID != curVoiceID && !req.IsAdmin {
+		return map[string]interface{}{"ok": false, "error": "Entre no mesmo canal de voz do bot para controlar o player."}
+	}
+	if req.Action == "enqueue" && curVoiceID != "" && req.VoiceChannelID != curVoiceID {
+		return map[string]interface{}{"ok": false, "error": "O bot ja esta tocando em outra sala de voz."}
+	}
+
+	switch req.Action {
+	case "enqueue":
+		tracks, err := e.resolveTracks(req.Value, reqBy, maxPlaylist)
+		if err != nil {
+			log.Printf("[youtube-music] [interact] Erro ao adicionar %q (%s): %v", req.Value, reqBy, err)
+			return map[string]interface{}{"ok": false, "error": err.Error()}
+		}
+		added, _ := e.enqueueTracks(tracks, req.VoiceChannelID, req.VoiceChannelName)
+		log.Printf("[youtube-music] [interact] %s adicionou %d faixa(s) na fila", reqBy, added)
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "message": fmt.Sprintf("%d faixa(s) adicionada(s) na fila.", added)}
+
+	case "play_pause":
+		e.mu.Lock()
+		if e.current != nil {
+			e.isPaused = !e.isPaused
+			e.isPlaying = !e.isPaused
+			if e.isPaused {
+				e.statusNote = "Reproducao pausada por " + reqBy
+				log.Printf("[youtube-music] [player] Pausado por %s", reqBy)
+			} else {
+				if e.audioFlowing {
+					e.positionUpdatedAt = time.Now().UnixMilli()
+				}
+				e.statusNote = "Reproducao retomada por " + reqBy
+				log.Printf("[youtube-music] [player] Retomado por %s", reqBy)
+			}
+		} else if len(e.queue) > 0 {
+			first := e.queue[0]
+			e.queue = e.queue[1:]
+			e.current = &first
+			e.voiceChannelID = req.VoiceChannelID
+			if req.VoiceChannelName != "" {
+				e.voiceChannelName = req.VoiceChannelName
+			}
+			e.statusNote = "Tocando: " + first.Title
+			e.startCurrentTrackLocked(0)
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "seek":
+		targetSec, parseErr := strconv.Atoi(strings.TrimSpace(req.Value))
+		if parseErr != nil {
+			return map[string]interface{}{"ok": false, "error": "Posicao de tempo invalida."}
+		}
+		e.mu.Lock()
+		if e.current == nil {
+			e.mu.Unlock()
+			return map[string]interface{}{"ok": false, "error": "Nenhuma musica tocando no momento."}
+		}
+		if e.current.DurationSec <= 0 {
+			e.mu.Unlock()
+			return map[string]interface{}{"ok": false, "error": "Nao e possivel avancar/retroceder em transmissao ao vivo."}
+		}
+		if targetSec < 0 {
+			targetSec = 0
+		}
+		maxTarget := max(0, e.current.DurationSec-1)
+		if targetSec > maxTarget {
+			targetSec = maxTarget
+		}
+		e.statusNote = fmt.Sprintf("Posicao ajustada para %s (%s)", formatDuration(targetSec), reqBy)
+		log.Printf("[youtube-music] [player] Seek para %s por %s", formatDuration(targetSec), reqBy)
+		e.startCurrentTrackLocked(targetSec)
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "next":
+		e.mu.Lock()
+		if e.current != nil {
+			e.stopPlaybackLocked()
+			if e.loopMode == "queue" {
+				e.queue = append(e.queue, *e.current)
+			}
+			e.history = append(e.history, *e.current)
+			if len(e.queue) > 0 {
+				nextTr := e.queue[0]
+				e.queue = e.queue[1:]
+				e.current = &nextTr
+				e.statusNote = "Pulou para: " + nextTr.Title + " (" + reqBy + ")"
+				e.startCurrentTrackLocked(0)
+			} else {
+				e.current = nil
+				e.isPlaying = false
+				e.isPaused = false
+				e.statusNote = "Fila encerrada (" + reqBy + ")."
+				e.scheduleIdleDisconnectLocked()
+			}
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "prev":
+		e.mu.Lock()
+		if len(e.history) > 0 {
+			e.stopPlaybackLocked()
+			prevTr := e.history[len(e.history)-1]
+			e.history = e.history[:len(e.history)-1]
+			if e.current != nil {
+				e.queue = append([]QueueTrack{*e.current}, e.queue...)
+			}
+			e.current = &prevTr
+			e.statusNote = "Voltou para: " + prevTr.Title + " (" + reqBy + ")"
+			e.startCurrentTrackLocked(0)
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "stop":
+		e.mu.Lock()
+		e.cancelIdleTimerLocked()
+		e.cancelEmptyRoomTimerLocked()
+		e.stopPlaybackLocked()
+		e.current = nil
+		e.queue = nil
+		e.history = nil
+		e.isPlaying = false
+		e.isPaused = false
+		e.queuePage = 1
+		e.voiceChannelID = ""
+		e.voiceChannelName = ""
+		e.statusNote = "Player parado por " + reqBy
+		e.mu.Unlock()
+		log.Printf("[youtube-music] [player] Player parado por %s", reqBy)
+		e.voicePlayer.Disconnect()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "shuffle":
+		e.mu.Lock()
+		e.shuffle = !e.shuffle
+		if e.shuffle && len(e.queue) > 1 {
+			r := rand.New(rand.NewSource(time.Now().UnixNano()))
+			r.Shuffle(len(e.queue), func(i, j int) {
+				e.queue[i], e.queue[j] = e.queue[j], e.queue[i]
+			})
+		}
+		if e.shuffle {
+			e.statusNote = "Ordem aleatoria ativada"
+		} else {
+			e.statusNote = "Ordem aleatoria desativada"
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "loop":
+		e.mu.Lock()
+		switch e.loopMode {
+		case "off":
+			e.loopMode = "track"
+		case "track":
+			e.loopMode = "queue"
+		default:
+			e.loopMode = "off"
+		}
+		e.statusNote = "Modo repetir: " + e.loopMode
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "vol_down":
+		e.mu.Lock()
+		e.volume = max(10, e.volume-10)
+		newVol := e.volume
+		e.statusNote = fmt.Sprintf("Volume ajustado para %d%%", newVol)
+		e.mu.Unlock()
+		log.Printf("[youtube-music] [player] Volume alterado para %d%% por %s", newVol, reqBy)
+		e.voicePlayer.SetVolume(newVol)
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "vol_up":
+		e.mu.Lock()
+		e.volume = min(150, e.volume+10)
+		newVol := e.volume
+		e.statusNote = fmt.Sprintf("Volume ajustado para %d%%", newVol)
+		e.mu.Unlock()
+		log.Printf("[youtube-music] [player] Volume alterado para %d%% por %s", newVol, reqBy)
+		e.voicePlayer.SetVolume(newVol)
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "queue_play":
+		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
+		}
+		e.mu.Lock()
+		if idx >= 0 && idx < len(e.queue) {
+			e.stopPlaybackLocked()
+			if e.current != nil {
+				e.history = append(e.history, *e.current)
+			}
+			chosen := e.queue[idx]
+			e.queue = append(e.queue[:idx], e.queue[idx+1:]...)
+			e.current = &chosen
+			if e.voiceChannelID == "" {
+				e.voiceChannelID = req.VoiceChannelID
+				e.voiceChannelName = req.VoiceChannelName
+			}
+			e.statusNote = "Tocando: " + chosen.Title + " (" + reqBy + ")"
+			e.startCurrentTrackLocked(0)
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "queue_remove":
+		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
+		}
+		e.mu.Lock()
+		if idx >= 0 && idx < len(e.queue) {
+			e.queue = append(e.queue[:idx], e.queue[idx+1:]...)
+			e.statusNote = "Faixa removida da fila."
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "queue_move_up":
+		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
+		if err == nil {
+			e.mu.Lock()
+			if idx > 0 && idx < len(e.queue) {
+				e.queue[idx-1], e.queue[idx] = e.queue[idx], e.queue[idx-1]
+			}
+			e.mu.Unlock()
+			_ = e.syncPlayerMessage()
+		}
+		return map[string]interface{}{"ok": true}
+
+	case "queue_move_down":
+		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
+		if err == nil {
+			e.mu.Lock()
+			if idx >= 0 && idx+1 < len(e.queue) {
+				e.queue[idx+1], e.queue[idx] = e.queue[idx], e.queue[idx+1]
+			}
+			e.mu.Unlock()
+			_ = e.syncPlayerMessage()
+		}
+		return map[string]interface{}{"ok": true}
+
+	case "queue_clear":
+		e.mu.Lock()
+		e.queue = nil
+		e.queuePage = 1
+		e.statusNote = "Fila limpa por " + reqBy
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "queue_page_prev":
+		e.mu.Lock()
+		if e.queuePage > 1 {
+			e.queuePage--
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	case "queue_page_next":
+		e.mu.Lock()
+		e.queuePage++
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true}
+
+	default:
+		return map[string]interface{}{"ok": false, "error": "acao nao reconhecida"}
+	}
+}
+
+func main() {
+	port := strings.TrimSpace(os.Getenv("BALBURDIA_CALLBACK_PORT"))
+	if port == "" {
+		port = "19091"
+	}
+
+	engine := newPlayerEngine()
+	if engine.cfg.TextChannelID != "" {
+		go func() {
+			time.Sleep(1200 * time.Millisecond)
+			if err := engine.syncPlayerMessage(); err != nil {
+				log.Printf("[youtube-music] Nao foi possivel sincronizar player inicial: %v", err)
+			}
+		}()
+	}
+
+	requireToken := func(r *http.Request) bool {
+		if engine.pluginToken == "" {
+			return true
+		}
+		return r.Header.Get("X-Balburdia-Plugin-Token") == engine.pluginToken
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "ok",
+			"plugin":  engine.pluginID,
+			"version": pluginVersion,
+		})
+	})
+
+	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) {
+		if !requireToken(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+		if err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		engine.applyConfigRaw(raw)
+		if err := engine.syncPlayerMessage(); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+	})
+
+	mux.HandleFunc("/event", func(w http.ResponseWriter, r *http.Request) {
+		if !requireToken(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var ev ChatEventPayload
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		go engine.handleChatEvent(ev)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/interact", func(w http.ResponseWriter, r *http.Request) {
+		if !requireToken(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req InteractRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid payload", http.StatusBadRequest)
+			return
+		}
+		resp := engine.handleInteract(req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	addr := "127.0.0.1:" + port
+	log.Printf("[youtube-music] Plugin v%s pronto em http://%s (canal configurado: %q)", pluginVersion, addr, engine.cfg.TextChannelID)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatalf("[youtube-music] Erro fatal HTTP: %v", err)
+	}
+}
