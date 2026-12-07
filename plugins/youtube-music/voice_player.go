@@ -500,10 +500,8 @@ func (vp *VoicePlayer) runYTDLPResolve(ctx context.Context, ytdlp, target, cooki
 		"--no-warnings",
 	}
 	args = append(args, extraArgs...)
-	if cookiesPath != "" {
-		if info, err := os.Stat(cookiesPath); err == nil && !info.IsDir() {
-			args = append(args, "--cookies", cookiesPath)
-		}
+	if hasCookiesFile(cookiesPath) {
+		args = append(args, "--cookies", cookiesPath)
 	}
 	args = append(args, target)
 
@@ -559,16 +557,25 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 	}
 
 	cookiesPath := vp.cookiesPathFn()
+	cookiesActive := hasCookiesFile(cookiesPath)
+	fallbackClient := "youtube:player_client=android,ios,tv_embedded"
+	if cookiesActive {
+		fallbackClient = "youtube:player_client=tv,web,mweb"
+	}
 	var resolved string
 	if u, err := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath); err == nil {
 		resolved = u
 	} else {
 		// Automatic fallback client profile when YouTube bot check/cookies error occurs
-		if u2, err2 := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath, "--extractor-args", "youtube:player_client=android,ios,tv_embedded"); err2 == nil {
+		if u2, err2 := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath, "--extractor-args", fallbackClient); err2 == nil {
 			resolved = u2
 		} else {
-			combined := strings.ToLower(err.Error() + " " + err2.Error())
-			if strings.Contains(combined, "sign in") || strings.Contains(combined, "cookie") || strings.Contains(combined, "bot") {
+			combined := err.Error() + " " + err2.Error()
+			if isYouTubeAgeRestrictedError(combined) {
+				return "", false, fmt.Errorf(ageRestrictedMsg)
+			}
+			lowerCombined := strings.ToLower(combined)
+			if strings.Contains(lowerCombined, "sign in") || strings.Contains(lowerCombined, "cookie") || strings.Contains(lowerCombined, "bot") {
 				return "", false, fmt.Errorf("YouTube exigiu verificacao/cookies. Atualize o cookies.txt nas configuracoes do plugin")
 			}
 			return "", false, err

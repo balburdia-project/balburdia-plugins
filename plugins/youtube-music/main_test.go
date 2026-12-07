@@ -103,3 +103,27 @@ func TestClassifyYouTubeTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeCookiesContent(t *testing.T) {
+	raw := "\uFEFF\r\n\r\n# Netscape HTTP Cookie File\r\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\r\n"
+	got := normalizeCookiesContent(raw)
+	want := "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"
+	if got != want {
+		t.Fatalf("normalizeCookiesContent mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+	if empty := normalizeCookiesContent("\uFEFF \r\n\t "); empty != "" {
+		t.Fatalf("expected empty string for whitespace cookies, got %q", empty)
+	}
+}
+
+func TestIsYouTubeAgeRestrictedError(t *testing.T) {
+	if !isYouTubeAgeRestrictedError("ERROR: [youtube] F3E-FrMU580: Sign in to confirm your age. This video may be inappropriate for some users.") {
+		t.Fatalf("expected age-restricted error to match")
+	}
+	if !isYouTubeAgeRestrictedError("Video is age-restricted and only available on YouTube.") {
+		t.Fatalf("expected explicit age-restricted string to match")
+	}
+	if isYouTubeAgeRestrictedError("ERROR: [youtube] xyz: Video unavailable") {
+		t.Fatalf("did not expect unrelated unavailable error to match")
+	}
+}

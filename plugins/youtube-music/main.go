@@ -22,7 +22,40 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.2.8"
+const (
+	pluginVersion    = "0.2.9"
+	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
+)
+
+func normalizeCookiesContent(raw string) string {
+	clean := strings.TrimPrefix(raw, "\uFEFF")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+	clean = strings.TrimLeft(clean, "\n")
+	if strings.TrimSpace(clean) == "" {
+		return ""
+	}
+	if !strings.HasSuffix(clean, "\n") {
+		clean += "\n"
+	}
+	return clean
+}
+
+func hasCookiesFile(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func isYouTubeAgeRestrictedError(errText string) bool {
+	lower := strings.ToLower(errText)
+	if strings.Contains(lower, "confirm your age") || strings.Contains(lower, "age-restricted") {
+		return true
+	}
+	return strings.Contains(lower, "sign in") && strings.Contains(lower, "age")
+}
 
 type PluginConfig struct {
 	TextChannelID      string `json:"text_channel_id"`
@@ -290,8 +323,8 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 		e.voicePlayer.SetVolume(curVol)
 	}
 
-	if strings.TrimSpace(cfg.YouTubeCookies) != "" {
-		_ = os.WriteFile(e.cookiesFilePath(), []byte(cfg.YouTubeCookies), 0600)
+	if normCookies := normalizeCookiesContent(cfg.YouTubeCookies); normCookies != "" {
+		_ = os.WriteFile(e.cookiesFilePath(), []byte(normCookies), 0600)
 	} else {
 		_ = os.Remove(e.cookiesFilePath())
 	}
@@ -582,29 +615,48 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 
 	target, isURL, isExplicitPlaylist, listID := classifyYouTubeTarget(trimmed)
 
-	args := []string{
-		"--dump-single-json",
-		"--no-warnings",
-	}
-	if isExplicitPlaylist {
-		log.Printf("[youtube-music] [resolve] Playlist/Mix detectado (list=%s, max=%d)", listID, max(1, maxItems))
-		args = append(args, "--yes-playlist", "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
-	} else if isURL {
-		args = append(args, "--no-playlist", "--playlist-items", "1")
-	} else {
-		args = append(args, "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
-	}
-	if info, err := os.Stat(e.cookiesFilePath()); err == nil && !info.IsDir() {
-		args = append(args, "--cookies", e.cookiesFilePath())
-	}
-	args = append(args, target)
+	cookiesPath := e.cookiesFilePath()
+	cookiesActive := hasCookiesFile(cookiesPath)
 
-	var stderrBuf bytes.Buffer
-	cmd := exec.Command(ytdlpPath, args...)
-	cmd.Stderr = &stderrBuf
-	out, err := cmd.Output()
+	runResolve := func(extraArgs ...string) ([]byte, string, error) {
+		args := []string{
+			"--dump-single-json",
+			"--no-warnings",
+		}
+		if isExplicitPlaylist {
+			log.Printf("[youtube-music] [resolve] Playlist/Mix detectado (list=%s, max=%d)", listID, max(1, maxItems))
+			args = append(args, "--yes-playlist", "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
+		} else if isURL {
+			args = append(args, "--no-playlist", "--playlist-items", "1")
+		} else {
+			args = append(args, "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
+		}
+		args = append(args, extraArgs...)
+		if cookiesActive {
+			args = append(args, "--cookies", cookiesPath)
+		}
+		args = append(args, target)
+
+		var stderrBuf bytes.Buffer
+		cmd := exec.Command(ytdlpPath, args...)
+		cmd.Stderr = &stderrBuf
+		cmdOut, cmdErr := cmd.Output()
+		return cmdOut, strings.TrimSpace(stderrBuf.String()), cmdErr
+	}
+
+	out, errText, err := runResolve()
+	if err != nil && cookiesActive {
+		out2, errText2, err2 := runResolve("--extractor-args", "youtube:player_client=tv,web,mweb")
+		if err2 == nil {
+			out, errText, err = out2, errText2, nil
+		} else {
+			errText = errText + " " + errText2
+		}
+	}
 	if err != nil {
-		errText := strings.TrimSpace(stderrBuf.String())
+		if isYouTubeAgeRestrictedError(errText) {
+			return nil, fmt.Errorf(ageRestrictedMsg)
+		}
 		if len(errText) > 220 {
 			errText = errText[:220] + "..."
 		}
@@ -735,14 +787,36 @@ func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
 		target = "ytsearch5:" + trimmed
 	}
 
-	args := []string{"--flat-playlist", "--dump-single-json", "--no-warnings", "--playlist-end", "5"}
-	if info, err := os.Stat(e.cookiesFilePath()); err == nil && !info.IsDir() {
-		args = append(args, "--cookies", e.cookiesFilePath())
-	}
-	args = append(args, target)
+	cookiesPath := e.cookiesFilePath()
+	cookiesActive := hasCookiesFile(cookiesPath)
 
-	out, err := exec.Command(ytdlpPath, args...).Output()
+	runSearchCmd := func(extraArgs ...string) ([]byte, string, error) {
+		args := []string{"--flat-playlist", "--dump-single-json", "--no-warnings", "--playlist-end", "5"}
+		args = append(args, extraArgs...)
+		if cookiesActive {
+			args = append(args, "--cookies", cookiesPath)
+		}
+		args = append(args, target)
+		var stderrBuf bytes.Buffer
+		cmd := exec.Command(ytdlpPath, args...)
+		cmd.Stderr = &stderrBuf
+		cmdOut, cmdErr := cmd.Output()
+		return cmdOut, strings.TrimSpace(stderrBuf.String()), cmdErr
+	}
+
+	out, errText, err := runSearchCmd()
+	if err != nil && isURL && cookiesActive {
+		out2, errText2, err2 := runSearchCmd("--extractor-args", "youtube:player_client=tv,web,mweb")
+		if err2 == nil {
+			out, errText, err = out2, errText2, nil
+		} else {
+			errText = errText + " " + errText2
+		}
+	}
 	if err != nil {
+		if isYouTubeAgeRestrictedError(errText) {
+			return nil, fmt.Errorf(ageRestrictedMsg)
+		}
 		return nil, fmt.Errorf("erro na busca: %w", err)
 	}
 
