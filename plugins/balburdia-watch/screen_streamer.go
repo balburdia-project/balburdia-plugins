@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"log"
 	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"os/exec"
 	"runtime"
@@ -706,6 +708,105 @@ func splitH264AccessUnits(r io.Reader, onAU func([]byte) error) error {
 	}
 }
 
+// startLocalStreamAuthProxy creates a private 127.0.0.1 HTTP relay for FFmpeg so
+// Jellyfin auth headers and upstream URLs never appear on the ffmpeg process command line.
+func startLocalStreamAuthProxy(
+	parentCtx context.Context,
+	streamURL, apiKey, deviceID string,
+) (proxyURL string, closeFn func(), err error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+
+	secretPath := "/stream/" + newRandomHex(16)
+	authHeader := buildJellyfinAuthHeader(apiKey, deviceID)
+	cleanKey := strings.TrimSpace(apiKey)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: 15 * time.Second,
+			}).DialContext,
+			ResponseHeaderTimeout: 40 * time.Second,
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.URL.Path), []byte(secretPath)) != 1 {
+			http.NotFound(w, r)
+			return
+		}
+
+		reqCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+
+		doneCh := make(chan struct{})
+		defer close(doneCh)
+		go func() {
+			select {
+			case <-parentCtx.Done():
+				cancel()
+			case <-doneCh:
+			}
+		}()
+
+		upReq, reqErr := http.NewRequestWithContext(reqCtx, r.Method, streamURL, nil)
+		if reqErr != nil {
+			http.Error(w, "invalid stream target", http.StatusBadGateway)
+			return
+		}
+		upReq.Header.Set("Authorization", authHeader)
+		upReq.Header.Set("X-MediaBrowser-Token", cleanKey)
+		upReq.Header.Set("X-Emby-Token", cleanKey)
+		upReq.Header.Set("Cache-Control", "no-cache")
+		if rng := r.Header.Get("Range"); rng != "" {
+			upReq.Header.Set("Range", rng)
+		}
+
+		resp, doErr := client.Do(upReq)
+		if doErr != nil {
+			http.Error(w, "upstream stream error", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+
+		for _, hdr := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "Content-Range"} {
+			if val := resp.Header.Get(hdr); val != "" {
+				w.Header().Set(hdr, val)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if r.Method == http.MethodGet {
+			_, _ = io.Copy(w, resp.Body)
+		}
+	})
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	var closeOnce sync.Once
+	closeFn = func() {
+		closeOnce.Do(func() {
+			_ = srv.Close()
+			_ = ln.Close()
+		})
+	}
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	return fmt.Sprintf("http://%s%s", ln.Addr().String(), secretPath), closeFn, nil
+}
+
 // StreamAV launches a single synchronized FFmpeg transcode/ingest reader from Jellyfin and feeds
 // H.264 video frames + real-time gain-adjusted Opus audio frames into WebRTC.
 func (ss *ScreenStreamer) StreamAV(
@@ -788,6 +889,12 @@ func (ss *ScreenStreamer) StreamAV(
 		}
 	}()
 
+	localStreamURL, closeProxy, err := startLocalStreamAuthProxy(streamCtx, streamURL, apiKey, deviceID)
+	if err != nil {
+		return false, fmt.Errorf("falha ao iniciar proxy local de stream: %w", err)
+	}
+	defer closeProxy()
+
 	ingestArgs := []string{
 		"-hide_banner",
 		"-loglevel", "error",
@@ -796,11 +903,10 @@ func (ss *ScreenStreamer) StreamAV(
 		"-probesize", "524288",
 		"-analyzeduration", "1500000",
 		"-thread_queue_size", "1024",
-		"-headers", fmt.Sprintf("Authorization: %s\r\nX-Emby-Token: %s\r\nCache-Control: no-cache\r\n", buildJellyfinAuthHeader(apiKey, deviceID), strings.TrimSpace(apiKey)),
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
 		"-reconnect_delay_max", "5",
-		"-i", streamURL,
+		"-i", localStreamURL,
 		"-map", "0:v:0",
 		"-vf", fmt.Sprintf("scale=-2:'min(%d,ih)'", prof.MaxHeight),
 		"-c:v", "libx264",

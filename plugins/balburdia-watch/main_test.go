@@ -2,9 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateJellyfinBaseURL(t *testing.T) {
@@ -177,6 +183,103 @@ func TestIsH264IDR(t *testing.T) {
 	pFrameAU := []byte{0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22}
 	if isH264IDR(pFrameAU) {
 		t.Fatalf("expected isH264IDR to return false for non-IDR P-frame")
+	}
+}
+
+func TestIsValidJellyfinItemID(t *testing.T) {
+	valid := []string{"abc123", "ITEM_01-xyz", "706cdc4d494960d3d38075a34e1a2dac"}
+	for _, id := range valid {
+		if !isValidJellyfinItemID(id) {
+			t.Fatalf("expected valid item id %q", id)
+		}
+	}
+	invalid := []string{"", "   ", "../etc/passwd", "a/b", "id?x=1", "id#frag", strings.Repeat("a", 81)}
+	for _, id := range invalid {
+		if isValidJellyfinItemID(id) {
+			t.Fatalf("expected invalid item id %q", id)
+		}
+	}
+}
+
+func TestBuildPosterURLProxyFormat(t *testing.T) {
+	c := NewJellyfinClient()
+	c.SetProxyMeta("balburdia-watch", "srv_custom_1")
+	c.Configure("https://secret-jellyfin.example.com", "super-secret-api-key", "")
+
+	got := c.BuildPosterURL("item_ABC-123")
+	if !strings.HasPrefix(got, "/api/plugins/balburdia-watch/poster?") {
+		t.Fatalf("unexpected proxy poster URL format: %s", got)
+	}
+	if strings.Contains(got, "secret-jellyfin.example.com") || strings.Contains(got, "super-secret-api-key") {
+		t.Fatalf("poster URL must not expose jellyfin host or api key: %s", got)
+	}
+	parsed, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("invalid proxy poster URL: %v", err)
+	}
+	q := parsed.Query()
+	if q.Get("item_id") != "item_ABC-123" || q.Get("server_id") != "srv_custom_1" {
+		t.Fatalf("unexpected proxy poster query params: %v", q)
+	}
+	if bad := c.BuildPosterURL("../bad"); bad != "" {
+		t.Fatalf("expected empty URL for invalid item id, got %q", bad)
+	}
+}
+
+func TestLocalStreamAuthProxy(t *testing.T) {
+	var seenAuth, seenEmby string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenEmby = r.Header.Get("X-Emby-Token")
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("mock-mkv-bytes"))
+	}))
+	defer upstream.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	proxyURL, closeProxy, err := startLocalStreamAuthProxy(ctx, upstream.URL+"/Videos/123/stream.mkv", "jf-secret-key", "dev-1")
+	if err != nil {
+		t.Fatalf("startLocalStreamAuthProxy failed: %v", err)
+	}
+	defer closeProxy()
+
+	if !strings.HasPrefix(proxyURL, "http://127.0.0.1:") {
+		t.Fatalf("expected loopback proxyURL, got %q", proxyURL)
+	}
+	if strings.Contains(proxyURL, "jf-secret-key") || strings.Contains(proxyURL, upstream.URL) {
+		t.Fatalf("proxyURL leaked api key or upstream host: %q", proxyURL)
+	}
+
+	resp, err := http.Get(proxyURL)
+	if err != nil {
+		t.Fatalf("GET proxyURL failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || string(body) != "mock-mkv-bytes" {
+		t.Fatalf("unexpected proxy response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if !strings.Contains(seenAuth, `Token="jf-secret-key"`) || seenEmby != "jf-secret-key" {
+		t.Fatalf("expected auth headers upstream, got Authorization=%q X-Emby-Token=%q", seenAuth, seenEmby)
+	}
+
+	parsed, _ := url.Parse(proxyURL)
+	wrongResp, err := http.Get(fmt.Sprintf("%s://%s/stream/wrong", parsed.Scheme, parsed.Host))
+	if err != nil {
+		t.Fatalf("GET wrong path failed: %v", err)
+	}
+	_ = wrongResp.Body.Close()
+	if wrongResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on wrong path, got %d", wrongResp.StatusCode)
+	}
+
+	closeProxy()
+	if _, err := http.Get(proxyURL); err == nil {
+		t.Fatalf("expected error after proxy shutdown")
 	}
 }
 

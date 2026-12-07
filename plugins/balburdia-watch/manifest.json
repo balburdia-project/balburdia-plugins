@@ -1,7 +1,7 @@
 {
   "id": "balburdia-watch",
   "name": "Balburdia Watch",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Plugin independente nao oficial para assistir filmes e series em grupo na sala de voz, conectado ao seu proprio servidor Jellyfin com selecao de qualidade, audio e legendas.",
   "description_en": "Independent unofficial watch-party plugin for streaming movies and series to the voice room screen directly from your own Jellyfin server with quality, audio, and subtitle controls.",
   "author": "Balburdia Project",

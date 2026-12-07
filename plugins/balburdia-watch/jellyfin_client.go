@@ -155,9 +155,26 @@ type JellyfinClient struct {
 	apiKey       string
 	username     string
 	deviceID     string
+	pluginID     string
+	serverID     string
 	cachedUserID string
 	cachedForKey string
 	httpClient   *http.Client
+}
+
+func isValidJellyfinItemID(id string) bool {
+	trimmed := strings.TrimSpace(id)
+	if len(trimmed) == 0 || len(trimmed) > 80 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func newRandomHex(nBytes int) string {
@@ -186,6 +203,15 @@ func (c *JellyfinClient) DeviceID() string {
 		c.deviceID = "balburdia-watch-" + newRandomHex(6)
 	}
 	return c.deviceID
+}
+
+func (c *JellyfinClient) SetProxyMeta(pluginID, serverID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cleanPlugin := strings.TrimSpace(pluginID); cleanPlugin != "" {
+		c.pluginID = cleanPlugin
+	}
+	c.serverID = strings.TrimSpace(serverID)
 }
 
 func (c *JellyfinClient) Configure(baseURL, apiKey, username string) {
@@ -328,13 +354,87 @@ func (c *JellyfinClient) ResolveUserID(ctx context.Context) (string, error) {
 	return selectedID, nil
 }
 
-// BuildPosterURL returns a poster image URL without exposing any API key.
+// BuildPosterURL returns a relative Balburdia proxy path without exposing the Jellyfin URL or API key.
 func (c *JellyfinClient) BuildPosterURL(itemID string) string {
-	baseURL, _, _ := c.SnapshotAuth()
-	if baseURL == "" || strings.TrimSpace(itemID) == "" {
+	cleanID := strings.TrimSpace(itemID)
+	if !isValidJellyfinItemID(cleanID) {
 		return ""
 	}
-	return fmt.Sprintf("%s/Items/%s/Images/Primary?maxWidth=320&quality=85", baseURL, url.PathEscape(itemID))
+	c.mu.Lock()
+	baseURL := c.baseURL
+	pluginID := strings.TrimSpace(c.pluginID)
+	serverID := strings.TrimSpace(c.serverID)
+	c.mu.Unlock()
+	if baseURL == "" {
+		return ""
+	}
+	if pluginID == "" {
+		pluginID = pluginVersionFallbackID()
+	}
+	q := url.Values{}
+	q.Set("item_id", cleanID)
+	if serverID != "" {
+		q.Set("server_id", serverID)
+	}
+	return fmt.Sprintf("/api/plugins/%s/poster?%s", url.PathEscape(pluginID), q.Encode())
+}
+
+func pluginVersionFallbackID() string {
+	return "balburdia-watch"
+}
+
+// FetchPoster retrieves a poster image from Jellyfin using private auth headers without exposing URLs or API keys.
+func (c *JellyfinClient) FetchPoster(ctx context.Context, itemID string) ([]byte, string, error) {
+	cleanID := strings.TrimSpace(itemID)
+	if !isValidJellyfinItemID(cleanID) {
+		return nil, "", fmt.Errorf("item_id invalido")
+	}
+	baseURL, apiKey, _ := c.SnapshotAuth()
+	if baseURL == "" || apiKey == "" {
+		return nil, "", fmt.Errorf("Jellyfin nao configurado")
+	}
+
+	fullURL := fmt.Sprintf("%s/Items/%s/Images/Primary?maxWidth=320&quality=85", baseURL, url.PathEscape(cleanID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("requisicao de capa invalida")
+	}
+	req.Header.Set("Authorization", buildJellyfinAuthHeader(apiKey, c.DeviceID()))
+	req.Header.Set("X-MediaBrowser-Token", apiKey)
+	req.Header.Set("X-Emby-Token", apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("falha ao buscar capa no Jellyfin")
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("Jellyfin retornou HTTP %d", resp.StatusCode)
+	}
+
+	const maxPosterBytes = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPosterBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("erro ao ler imagem da capa")
+	}
+	if len(data) == 0 || len(data) > maxPosterBytes {
+		return nil, "", fmt.Errorf("tamanho de imagem invalido")
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
+	switch ct {
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+	default:
+		ct = strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
+		switch ct {
+		case "image/jpeg", "image/png", "image/webp", "image/gif":
+		default:
+			return nil, "", fmt.Errorf("formato de imagem nao suportado")
+		}
+	}
+
+	return data, ct, nil
 }
 
 func ticksToSec(ticks int64) int {

@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.5"
+const pluginVersion = "0.1.6"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -91,6 +91,7 @@ type WatchCardPayload struct {
 	VoiceChannelName  string               `json:"voice_channel_name,omitempty"`
 	IsPlaying         bool                 `json:"is_playing"`
 	IsPaused          bool                 `json:"is_paused"`
+	LoopMode          string               `json:"loop_mode,omitempty"`
 	Quality           string               `json:"quality"`
 	FPS               int                  `json:"fps"`
 	Volume            int                  `json:"volume"`
@@ -153,6 +154,7 @@ type WatchEngine struct {
 	voiceChannelName  string
 	isPlaying         bool
 	isPaused          bool
+	loopMode          string
 	quality           string
 	fps               int
 	volume            int
@@ -185,6 +187,7 @@ func newWatchEngine() *WatchEngine {
 		botToken:      os.Getenv("BALBURDIA_BOT_TOKEN"),
 		botUserID:     os.Getenv("BALBURDIA_BOT_USER_ID"),
 		dataDir:       os.Getenv("BALBURDIA_DATA_DIR"),
+		loopMode:      "off",
 		quality:       "720p",
 		fps:           24,
 		volume:        80,
@@ -204,6 +207,7 @@ func newWatchEngine() *WatchEngine {
 	if eng.pluginID == "" {
 		eng.pluginID = "balburdia-watch"
 	}
+	eng.jf.SetProxyMeta(eng.pluginID, eng.serverID)
 	if eng.dataDir == "" {
 		eng.dataDir = "."
 	}
@@ -414,6 +418,7 @@ func (e *WatchEngine) buildCardJSON() string {
 		VoiceChannelName:  e.voiceChannelName,
 		IsPlaying:         e.isPlaying,
 		IsPaused:          e.isPaused,
+		LoopMode:          e.loopMode,
 		Quality:           e.quality,
 		FPS:               e.fps,
 		Volume:            e.volume,
@@ -799,6 +804,20 @@ func (e *WatchEngine) runTrackLoop(
 	if playErr != nil {
 		log.Printf("[balburdia-watch] Erro ao transmitir '%s': %v", track.Title, playErr)
 		e.statusNote = fmt.Sprintf("Falha ao reproduzir '%s': %v", track.Title, playErr)
+	}
+
+	if finishedNormally && playErr == nil && e.current != nil {
+		if e.loopMode == "track" || (e.loopMode == "queue" && len(e.queue) == 0) {
+			log.Printf("[balburdia-watch] [stream] Repetindo %q (loop=%s)", e.current.Title, e.loopMode)
+			e.statusNote = "Repetindo faixa atual"
+			e.startCurrentTrackLocked(0, true)
+			e.mu.Unlock()
+			_ = e.syncPlayerMessage()
+			return
+		}
+		if e.loopMode == "queue" && len(e.queue) > 0 {
+			e.queue = append(e.queue, *e.current)
+		}
 	}
 
 	if e.current != nil {
@@ -1390,6 +1409,9 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 		e.mu.Lock()
 		if e.current != nil {
 			e.stopPlaybackLocked()
+			if e.loopMode == "queue" {
+				e.queue = append(e.queue, *e.current)
+			}
 			e.history = append(e.history, *e.current)
 			if len(e.queue) > 0 {
 				nextTr := e.queue[0]
@@ -1460,6 +1482,22 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 		e.streamer.Disconnect()
 		_ = e.syncPlayerMessage()
 		return map[string]interface{}{"ok": true}
+
+	case "loop":
+		e.mu.Lock()
+		switch e.loopMode {
+		case "off":
+			e.loopMode = "track"
+		case "track":
+			e.loopMode = "queue"
+		default:
+			e.loopMode = "off"
+		}
+		mode := e.loopMode
+		e.statusNote = "Modo repetir: " + mode
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "loop_mode": mode}
 
 	case "vol_down":
 		e.mu.Lock()
@@ -1656,6 +1694,36 @@ func main() {
 		resp := engine.handleInteract(req)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("/poster", func(w http.ResponseWriter, r *http.Request) {
+		if !requireToken(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		itemID := strings.TrimSpace(r.URL.Query().Get("item_id"))
+		if !isValidJellyfinItemID(itemID) {
+			http.Error(w, "invalid item_id", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		data, contentType, err := engine.jf.FetchPoster(ctx, itemID)
+		if err != nil {
+			http.Error(w, "poster unavailable", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(data)
+		}
 	})
 
 	addr := "127.0.0.1:" + port
