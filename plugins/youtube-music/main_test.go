@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestClassifyYouTubeTarget(t *testing.T) {
 	cases := []struct {
@@ -125,5 +128,22 @@ func TestIsYouTubeAgeRestrictedError(t *testing.T) {
 	}
 	if isYouTubeAgeRestrictedError("ERROR: [youtube] xyz: Video unavailable") {
 		t.Fatalf("did not expect unrelated unavailable error to match")
+	}
+}
+
+func TestBuildYTDLPRuntimeFlags(t *testing.T) {
+	modernHelp := "... --js-runtimes RUNTIMES ... --remote-components COMPONENTS ..."
+	if got := buildYTDLPRuntimeFlags(modernHelp, false, true); !reflect.DeepEqual(got, []string{"--js-runtimes", "node", "--remote-components", "ejs:github"}) {
+		t.Fatalf("node-only mismatch: got %v", got)
+	}
+	if got := buildYTDLPRuntimeFlags(modernHelp, true, false); !reflect.DeepEqual(got, []string{"--js-runtimes", "deno", "--remote-components", "ejs:github"}) {
+		t.Fatalf("deno-only mismatch: got %v", got)
+	}
+	legacyHelp := "Usage: yt-dlp [OPTIONS] URL\n  --cookies FILE\n"
+	if got := buildYTDLPRuntimeFlags(legacyHelp, true, true); len(got) != 0 {
+		t.Fatalf("expected empty flags for older yt-dlp without --js-runtimes, got %v", got)
+	}
+	if got := buildYTDLPRuntimeFlags(modernHelp, false, false); len(got) != 0 {
+		t.Fatalf("expected empty flags when no runtime installed, got %v", got)
 	}
 }

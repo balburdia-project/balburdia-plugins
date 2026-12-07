@@ -23,9 +23,82 @@ import (
 )
 
 const (
-	pluginVersion    = "0.2.9"
+	pluginVersion    = "0.2.10"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
+
+var (
+	ytdlpRuntimeMu    sync.Mutex
+	ytdlpRuntimeCache = make(map[string][]string)
+)
+
+func buildYTDLPRuntimeFlags(helpText string, hasDeno, hasNode bool) []string {
+	if !hasDeno && !hasNode {
+		return nil
+	}
+	var flags []string
+	if strings.Contains(helpText, "--js-runtimes") {
+		if hasDeno {
+			flags = append(flags, "--js-runtimes", "deno")
+		}
+		if hasNode {
+			flags = append(flags, "--js-runtimes", "node")
+		}
+	}
+	if len(flags) > 0 && strings.Contains(helpText, "--remote-components") {
+		flags = append(flags, "--remote-components", "ejs:github")
+	}
+	return flags
+}
+
+func detectYTDLPRuntimeFlags(ytdlpPath string) []string {
+	cleanPath := strings.TrimSpace(ytdlpPath)
+	if cleanPath == "" {
+		return nil
+	}
+
+	ytdlpRuntimeMu.Lock()
+	if cached, ok := ytdlpRuntimeCache[cleanPath]; ok {
+		out := make([]string, len(cached))
+		copy(out, cached)
+		ytdlpRuntimeMu.Unlock()
+		return out
+	}
+	ytdlpRuntimeMu.Unlock()
+
+	_, denoErr := exec.LookPath("deno")
+	_, nodeErr := exec.LookPath("node")
+	hasDeno := denoErr == nil
+	hasNode := nodeErr == nil
+
+	var flags []string
+	if hasDeno || hasNode {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		helpOut, _ := exec.CommandContext(ctx, cleanPath, "--help").CombinedOutput()
+		flags = buildYTDLPRuntimeFlags(string(helpOut), hasDeno, hasNode)
+	}
+
+	ytdlpRuntimeMu.Lock()
+	if existing, ok := ytdlpRuntimeCache[cleanPath]; ok {
+		out := make([]string, len(existing))
+		copy(out, existing)
+		ytdlpRuntimeMu.Unlock()
+		return out
+	}
+	cachedCopy := make([]string, len(flags))
+	copy(cachedCopy, flags)
+	ytdlpRuntimeCache[cleanPath] = cachedCopy
+	ytdlpRuntimeMu.Unlock()
+
+	if len(flags) > 0 {
+		log.Printf("[youtube-music] [yt-dlp] Runtime flags: %s", strings.Join(flags, " "))
+	}
+
+	out := make([]string, len(flags))
+	copy(out, flags)
+	return out
+}
 
 func normalizeCookiesContent(raw string) string {
 	clean := strings.TrimPrefix(raw, "\uFEFF")
@@ -617,6 +690,7 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 
 	cookiesPath := e.cookiesFilePath()
 	cookiesActive := hasCookiesFile(cookiesPath)
+	runtimeFlags := detectYTDLPRuntimeFlags(ytdlpPath)
 
 	runResolve := func(extraArgs ...string) ([]byte, string, error) {
 		args := []string{
@@ -627,10 +701,11 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 			log.Printf("[youtube-music] [resolve] Playlist/Mix detectado (list=%s, max=%d)", listID, max(1, maxItems))
 			args = append(args, "--yes-playlist", "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
 		} else if isURL {
-			args = append(args, "--no-playlist", "--playlist-items", "1")
+			args = append(args, "--no-playlist", "--playlist-items", "1", "-f", "bestaudio[ext=webm]/bestaudio/best", "--ignore-no-formats-error")
 		} else {
 			args = append(args, "--flat-playlist", "--playlist-end", strconv.Itoa(max(1, maxItems)))
 		}
+		args = append(args, runtimeFlags...)
 		args = append(args, extraArgs...)
 		if cookiesActive {
 			args = append(args, "--cookies", cookiesPath)
@@ -646,7 +721,7 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 
 	out, errText, err := runResolve()
 	if err != nil && cookiesActive {
-		out2, errText2, err2 := runResolve("--extractor-args", "youtube:player_client=tv,web,mweb")
+		out2, errText2, err2 := runResolve("--extractor-args", "youtube:player_client=web_safari,web,mweb")
 		if err2 == nil {
 			out, errText, err = out2, errText2, nil
 		} else {
@@ -789,9 +864,11 @@ func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
 
 	cookiesPath := e.cookiesFilePath()
 	cookiesActive := hasCookiesFile(cookiesPath)
+	runtimeFlags := detectYTDLPRuntimeFlags(ytdlpPath)
 
 	runSearchCmd := func(extraArgs ...string) ([]byte, string, error) {
 		args := []string{"--flat-playlist", "--dump-single-json", "--no-warnings", "--playlist-end", "5"}
+		args = append(args, runtimeFlags...)
 		args = append(args, extraArgs...)
 		if cookiesActive {
 			args = append(args, "--cookies", cookiesPath)
@@ -806,7 +883,7 @@ func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
 
 	out, errText, err := runSearchCmd()
 	if err != nil && isURL && cookiesActive {
-		out2, errText2, err2 := runSearchCmd("--extractor-args", "youtube:player_client=tv,web,mweb")
+		out2, errText2, err2 := runSearchCmd("--extractor-args", "youtube:player_client=web_safari,web,mweb")
 		if err2 == nil {
 			out, errText, err = out2, errText2, nil
 		} else {

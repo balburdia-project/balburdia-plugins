@@ -499,6 +499,7 @@ func (vp *VoicePlayer) runYTDLPResolve(ctx context.Context, ytdlp, target, cooki
 		"-g",
 		"--no-warnings",
 	}
+	args = append(args, detectYTDLPRuntimeFlags(ytdlp)...)
 	args = append(args, extraArgs...)
 	if hasCookiesFile(cookiesPath) {
 		args = append(args, "--cookies", cookiesPath)
@@ -560,7 +561,7 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 	cookiesActive := hasCookiesFile(cookiesPath)
 	fallbackClient := "youtube:player_client=android,ios,tv_embedded"
 	if cookiesActive {
-		fallbackClient = "youtube:player_client=tv,web,mweb"
+		fallbackClient = "youtube:player_client=web_safari,web,mweb"
 	}
 	var resolved string
 	if u, err := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath); err == nil {
