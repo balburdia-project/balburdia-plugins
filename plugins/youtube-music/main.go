@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.2.10"
+	pluginVersion    = "0.2.11"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 

@@ -626,7 +626,18 @@ func (vp *VoicePlayer) PlayStream(
 	}
 
 	wroteAny, finishedNormally, err := vp.playStreamWithAudioURL(ctx, track, ffmpegPath, audioURL, startSec, isPausedFn, onProgressSec)
-	if err != nil && !wroteAny && fromCache && ctx.Err() == nil {
+	if err != nil && !wroteAny && ctx.Err() == nil {
+		log.Printf("[youtube-music] [stream] Falha ao abrir audio (%v) - tentando novamente a mesma URL", err)
+		select {
+		case <-ctx.Done():
+			return false, nil
+		case <-time.After(400 * time.Millisecond):
+		}
+		wroteAny, finishedNormally, err = vp.playStreamWithAudioURL(ctx, track, ffmpegPath, audioURL, startSec, isPausedFn, onProgressSec)
+	}
+	if err != nil && !wroteAny && ctx.Err() == nil {
+		log.Printf("[youtube-music] [stream] Revalidando URL via yt-dlp apos falha inicial (%v)", err)
+		_ = fromCache
 		vp.invalidateCachedAudioURL(trackURL)
 		freshURL, _, resolveErr := vp.resolveStreamAudioURLWithCache(ctx, trackURL)
 		if resolveErr == nil && freshURL != "" {
@@ -650,6 +661,8 @@ func (vp *VoicePlayer) playStreamWithAudioURL(
 		"-loglevel", "error",
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
+		"-reconnect_on_network_error", "1",
+		"-reconnect_on_http_error", "4xx,5xx",
 		"-reconnect_delay_max", "5",
 	}
 	if startSec > 0 {
@@ -767,20 +780,29 @@ func (vp *VoicePlayer) playStreamWithAudioURL(
 		}
 	}()
 
-	defer func() {
-		close(doneWatch)
-		if cmdDec.Process != nil {
-			_ = cmdDec.Process.Kill()
-		}
-		if cmdEnc.Process != nil {
-			_ = cmdEnc.Process.Kill()
-		}
-		_ = cmdDec.Wait()
-		_ = cmdEnc.Wait()
-	}()
+	var cleanupOnce sync.Once
+	cleanupProcs := func() {
+		cleanupOnce.Do(func() {
+			close(doneWatch)
+			if cmdDec.Process != nil {
+				_ = cmdDec.Process.Kill()
+			}
+			if cmdEnc.Process != nil {
+				_ = cmdEnc.Process.Kill()
+			}
+			_ = cmdDec.Wait()
+			_ = cmdEnc.Wait()
+		})
+	}
+	defer cleanupProcs()
 
 	ogg, _, err := oggreader.NewWith(encStdout)
 	if err != nil {
+		cleanupProcs()
+		errMsg := strings.TrimSpace(decStderr.String() + " " + encStderr.String())
+		if errMsg != "" {
+			return false, false, fmt.Errorf("falha ao abrir stream Ogg Opus (%v): %s", err, errMsg)
+		}
 		return false, false, fmt.Errorf("falha ao abrir stream Ogg Opus: %w", err)
 	}
 
@@ -821,9 +843,18 @@ func (vp *VoicePlayer) playStreamWithAudioURL(
 			if ctx.Err() != nil {
 				return wroteAnyFrame, false, nil
 			}
+			if !wroteAnyFrame {
+				cleanupProcs()
+				errMsg := strings.TrimSpace(decStderr.String() + " " + encStderr.String())
+				if errMsg != "" {
+					return false, false, fmt.Errorf("stream encerrado sem quadros de audio: %s", errMsg)
+				}
+				return false, false, fmt.Errorf("stream encerrado sem quadros de audio")
+			}
 			if readErr == io.EOF {
 				return wroteAnyFrame, true, nil
 			}
+			cleanupProcs()
 			errMsg := strings.TrimSpace(decStderr.String() + " " + encStderr.String())
 			if errMsg != "" {
 				return wroteAnyFrame, false, fmt.Errorf("stream encerrado (%v): %s", readErr, errMsg)
