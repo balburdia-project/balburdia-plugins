@@ -53,10 +53,14 @@ type ScreenStreamer struct {
 	screenTrackRemoved bool
 	lastIDR            []byte
 	pauseCancel        context.CancelFunc
+	pauseDone          chan struct{}
 
 	volumePercent         atomic.Int32
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
 }
+
+// 3-byte 20ms Opus DTX silence frame keeps browser WebRTC jitter buffers alive during seeks/pause.
+var opusSilenceFrame = []byte{0xF8, 0xFF, 0xFE}
 
 func NewScreenStreamer(
 	apiURL, botToken, botUserID string,
@@ -468,18 +472,24 @@ func (ss *ScreenStreamer) readWSLoop(conn *websocket.Conn, pubPC *webrtc.PeerCon
 	}
 }
 
-// StopPauseLoop stops any active paused frozen-frame refresher.
+// StopPauseLoop stops any active paused frozen-frame and silence refresher and waits for exit.
 func (ss *ScreenStreamer) StopPauseLoop() {
 	ss.mu.Lock()
 	cancel := ss.pauseCancel
+	done := ss.pauseDone
 	ss.pauseCancel = nil
+	ss.pauseDone = nil
 	ss.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	if done != nil {
+		<-done
+	}
 }
 
-// StartPauseLoop repeats the last IDR keyframe at 1 FPS while paused so viewers keep seeing a frozen frame.
+// StartPauseLoop repeats the last IDR keyframe at 1 FPS and sends 20ms Opus silence frames while paused
+// so viewers keep seeing a frozen frame and browser WebRTC audio buffers stay healthy across resume.
 func (ss *ScreenStreamer) StartPauseLoop() {
 	ss.StopPauseLoop()
 	ss.mu.Lock()
@@ -490,26 +500,50 @@ func (ss *ScreenStreamer) StartPauseLoop() {
 	idr := make([]byte, len(ss.lastIDR))
 	copy(idr, ss.lastIDR)
 	vt := ss.videoTrack
+	at := ss.audioTrack
 	pCtx, pCancel := context.WithCancel(context.Background())
+	pDone := make(chan struct{})
 	ss.pauseCancel = pCancel
+	ss.pauseDone = pDone
 	ss.mu.Unlock()
 
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
+		defer close(pDone)
+		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
+
 		// Emit one immediate keyframe when entering pause so the frozen scene stays crisp.
 		ss.streamMu.Lock()
-		_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+		if pCtx.Err() == nil {
+			_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+		}
 		ss.streamMu.Unlock()
+
+		tickCount := 0
 		for {
 			select {
 			case <-pCtx.Done():
 				return
 			case <-ticker.C:
+				tickCount++
+				emitVideo := tickCount%50 == 0
+				if !emitVideo && at == nil {
+					continue
+				}
 				ss.streamMu.Lock()
-				err := vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+				if pCtx.Err() != nil {
+					ss.streamMu.Unlock()
+					return
+				}
+				var wErr error
+				if emitVideo {
+					wErr = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+				}
+				if wErr == nil && at != nil {
+					wErr = at.WriteSample(media.Sample{Data: opusSilenceFrame, Duration: 20 * time.Millisecond})
+				}
 				ss.streamMu.Unlock()
-				if err != nil {
+				if wErr != nil {
 					return
 				}
 			}
@@ -835,6 +869,40 @@ func (ss *ScreenStreamer) StreamAV(
 		return false, fmt.Errorf("tracks WebRTC de tela nao inicializadas")
 	}
 
+	// Keep WebRTC RTP audio clocks alive with 20ms Opus silence while Jellyfin seeks/opens the stream.
+	seekSilenceCtx, seekSilenceCancel := context.WithCancel(streamCtx)
+	seekSilenceDone := make(chan struct{})
+	var stopSeekSilenceOnce sync.Once
+	stopSeekSilence := func() {
+		stopSeekSilenceOnce.Do(func() {
+			seekSilenceCancel()
+			<-seekSilenceDone
+		})
+	}
+	defer stopSeekSilence()
+
+	go func() {
+		defer close(seekSilenceDone)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-seekSilenceCtx.Done():
+				return
+			case <-ticker.C:
+				if seekSilenceCtx.Err() != nil {
+					return
+				}
+				if wErr := audioTrack.WriteSample(media.Sample{
+					Data:     opusSilenceFrame,
+					Duration: 20 * time.Millisecond,
+				}); wErr != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	ffmpegPath := findFFmpegBinary()
 	if ffmpegPath == "" {
 		return false, fmt.Errorf("ffmpeg nao encontrado no servidor")
@@ -1067,8 +1135,8 @@ func (ss *ScreenStreamer) StreamAV(
 			}
 		case <-streamCtx.Done():
 			return false, nil
-		case <-time.After(1500 * time.Millisecond):
-			// Some files might not have an audio stream
+		case <-time.After(5 * time.Second):
+			log.Printf("[balburdia-watch] [stream] Aviso: stream sem conexao de audio apos 5s")
 		}
 	}
 	if audioConn != nil {
@@ -1188,6 +1256,7 @@ func (ss *ScreenStreamer) StreamAV(
 					case <-streamCtx.Done():
 						return
 					}
+					stopSeekSilence()
 					audioClockStarted = true
 				} else {
 					if now := time.Now(); now.Sub(nextAudioAt) > 4*sampleDur {
@@ -1208,6 +1277,7 @@ func (ss *ScreenStreamer) StreamAV(
 			}
 		}()
 	} else {
+		stopSeekSilence()
 		audioReadyOnce.Do(func() { close(audioReadyCh) })
 		_ = opusStdin.Close()
 	}

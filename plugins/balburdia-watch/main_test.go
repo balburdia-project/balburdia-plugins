@@ -283,3 +283,33 @@ func TestLocalStreamAuthProxy(t *testing.T) {
 	}
 }
 
+func TestIsWatchableCollectionType(t *testing.T) {
+	for _, allowed := range []string{"movies", "tvshows", "homevideos", "mixed", "boxsets", ""} {
+		if !isWatchableCollectionType(allowed) {
+			t.Fatalf("expected watchable collection type %q", allowed)
+		}
+	}
+	for _, skipped := range []string{"music", "books", "audiobooks", "playlists", "livetv", "photos"} {
+		if isWatchableCollectionType(skipped) {
+			t.Fatalf("expected non-watchable collection type %q", skipped)
+		}
+	}
+}
+
+func TestParseCatalogSearchInput(t *testing.T) {
+	q, lib, sort, start, lim := parseCatalogSearchInput("  batman begins  ")
+	if q != "batman begins" || lib != "" || sort != "recent" || start != 0 || lim != 20 {
+		t.Fatalf("plain string parse mismatch: q=%q lib=%q sort=%q start=%d lim=%d", q, lib, sort, start, lim)
+	}
+
+	q, lib, sort, start, lim = parseCatalogSearchInput(`{"query":"matrix","library_id":"lib_01","sort":"az","start_index":40,"limit":999}`)
+	if q != "matrix" || lib != "lib_01" || sort != "az" || start != 40 || lim != 50 {
+		t.Fatalf("json parse mismatch: q=%q lib=%q sort=%q start=%d lim=%d", q, lib, sort, start, lim)
+	}
+
+	_, badLib, badSort, badStart, badLim := parseCatalogSearchInput(`{"library_id":"../bad","sort":"other","start_index":-5,"limit":0}`)
+	if badLib != "" || badSort != "recent" || badStart != 0 || badLim != 20 {
+		t.Fatalf("clamping mismatch: lib=%q sort=%q start=%d lim=%d", badLib, badSort, badStart, badLim)
+	}
+}
+

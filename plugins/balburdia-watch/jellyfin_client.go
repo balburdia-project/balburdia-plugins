@@ -54,6 +54,19 @@ type WatchCatalogItem struct {
 	Overview      string `json:"overview,omitempty"`
 }
 
+type WatchLibraryItem struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	CollectionType string `json:"collection_type,omitempty"`
+}
+
+type WatchCatalogSearchResult struct {
+	Items      []WatchCatalogItem `json:"items"`
+	TotalCount int                `json:"total_count"`
+	StartIndex int                `json:"start_index"`
+	Limit      int                `json:"limit"`
+}
+
 type WatchSeasonItem struct {
 	SeasonID    string `json:"season_id"`
 	SeriesID    string `json:"series_id"`
@@ -457,19 +470,88 @@ func formatWatchDuration(totalSec int) string {
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
-func (c *JellyfinClient) SearchCatalog(ctx context.Context, query string) ([]WatchCatalogItem, error) {
+func isWatchableCollectionType(collectionType string) bool {
+	switch strings.ToLower(strings.TrimSpace(collectionType)) {
+	case "music", "books", "audiobooks", "playlists", "livetv", "photos":
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *JellyfinClient) GetLibraries(ctx context.Context) ([]WatchLibraryItem, error) {
 	userID, err := c.ResolveUserID(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	var resp struct {
+		Items []struct {
+			ID             string `json:"Id"`
+			Name           string `json:"Name"`
+			CollectionType string `json:"CollectionType"`
+		} `json:"Items"`
+	}
+	path := fmt.Sprintf("/Users/%s/Views", url.PathEscape(userID))
+	if err := c.doJSON(ctx, http.MethodGet, path, &resp); err != nil {
+		return nil, err
+	}
+
+	out := make([]WatchLibraryItem, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		cleanID := strings.TrimSpace(it.ID)
+		cleanName := strings.TrimSpace(it.Name)
+		if !isValidJellyfinItemID(cleanID) || cleanName == "" {
+			continue
+		}
+		if !isWatchableCollectionType(it.CollectionType) {
+			continue
+		}
+		out = append(out, WatchLibraryItem{
+			ID:             cleanID,
+			Name:           cleanName,
+			CollectionType: strings.ToLower(strings.TrimSpace(it.CollectionType)),
+		})
+	}
+	return out, nil
+}
+
+func (c *JellyfinClient) SearchCatalogPage(ctx context.Context, query, libraryID, sortMode string, startIndex, limit int) (WatchCatalogSearchResult, error) {
+	if startIndex < 0 {
+		startIndex = 0
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	res := WatchCatalogSearchResult{
+		Items:      []WatchCatalogItem{},
+		StartIndex: startIndex,
+		Limit:      limit,
+	}
+
+	userID, err := c.ResolveUserID(ctx)
+	if err != nil {
+		return res, err
+	}
+
 	q := url.Values{}
 	q.Set("IncludeItemTypes", "Movie,Series")
 	q.Set("Recursive", "true")
-	q.Set("Limit", "15")
+	q.Set("StartIndex", strconv.Itoa(startIndex))
+	q.Set("Limit", strconv.Itoa(limit))
 	q.Set("Fields", "ProductionYear,RunTimeTicks,Overview")
+	if cleanLib := strings.TrimSpace(libraryID); cleanLib != "" && isValidJellyfinItemID(cleanLib) {
+		q.Set("ParentId", cleanLib)
+	}
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
 		q.Set("SearchTerm", trimmed)
+		q.Set("SortBy", "SortName")
+		q.Set("SortOrder", "Ascending")
+	} else if strings.EqualFold(strings.TrimSpace(sortMode), "az") {
 		q.Set("SortBy", "SortName")
 		q.Set("SortOrder", "Ascending")
 	} else {
@@ -486,10 +568,11 @@ func (c *JellyfinClient) SearchCatalog(ctx context.Context, query string) ([]Wat
 			RunTimeTicks   int64  `json:"RunTimeTicks"`
 			Overview       string `json:"Overview"`
 		} `json:"Items"`
+		TotalRecordCount int `json:"TotalRecordCount"`
 	}
 	path := fmt.Sprintf("/Users/%s/Items?%s", url.PathEscape(userID), q.Encode())
 	if err := c.doJSON(ctx, http.MethodGet, path, &resp); err != nil {
-		return nil, err
+		return res, err
 	}
 
 	out := make([]WatchCatalogItem, 0, len(resp.Items))
@@ -509,7 +592,21 @@ func (c *JellyfinClient) SearchCatalog(ctx context.Context, query string) ([]Wat
 			Overview:      it.Overview,
 		})
 	}
-	return out, nil
+	res.Items = out
+	if resp.TotalRecordCount > 0 {
+		res.TotalCount = resp.TotalRecordCount
+	} else {
+		res.TotalCount = startIndex + len(out)
+	}
+	return res, nil
+}
+
+func (c *JellyfinClient) SearchCatalog(ctx context.Context, query string) ([]WatchCatalogItem, error) {
+	res, err := c.SearchCatalogPage(ctx, query, "", "recent", 0, 20)
+	if err != nil {
+		return nil, err
+	}
+	return res.Items, nil
 }
 
 func (c *JellyfinClient) GetSeasons(ctx context.Context, seriesID string) ([]WatchSeasonItem, error) {

@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.6"
+const pluginVersion = "0.1.7"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -1052,6 +1052,38 @@ func (e *WatchEngine) handleChatEvent(ev ChatEventPayload) {
 	_ = e.syncPlayerMessage()
 }
 
+func parseCatalogSearchInput(raw string) (query, libraryID, sortMode string, startIndex, limit int) {
+	trimmed := strings.TrimSpace(raw)
+	sortMode = "recent"
+	limit = 20
+	if strings.HasPrefix(trimmed, "{") {
+		var p struct {
+			Query      string `json:"query"`
+			LibraryID  string `json:"library_id"`
+			Sort       string `json:"sort"`
+			StartIndex int    `json:"start_index"`
+			Limit      int    `json:"limit"`
+		}
+		if json.Unmarshal([]byte(trimmed), &p) == nil {
+			query = strings.TrimSpace(p.Query)
+			if cleanLib := strings.TrimSpace(p.LibraryID); isValidJellyfinItemID(cleanLib) {
+				libraryID = cleanLib
+			}
+			if strings.EqualFold(strings.TrimSpace(p.Sort), "az") {
+				sortMode = "az"
+			}
+			if p.StartIndex >= 0 {
+				startIndex = p.StartIndex
+			}
+			if p.Limit > 0 {
+				limit = min(50, p.Limit)
+			}
+			return query, libraryID, sortMode, startIndex, limit
+		}
+	}
+	return trimmed, "", sortMode, 0, limit
+}
+
 func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{} {
 	e.mu.Lock()
 	targetChan := e.cfg.TextChannelID
@@ -1062,7 +1094,7 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 		return map[string]interface{}{"ok": false, "error": "Interacao fora do canal configurado para o player."}
 	}
 
-	if req.Action == "search" || req.Action == "seasons" || req.Action == "episodes" {
+	if req.Action == "libraries" || req.Action == "search" || req.Action == "seasons" || req.Action == "episodes" {
 		if err := e.ensureJellyfinConfigured(); err != nil {
 			return map[string]interface{}{"ok": false, "error": err.Error()}
 		}
@@ -1070,12 +1102,25 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 		defer cancel()
 
 		switch req.Action {
-		case "search":
-			items, err := e.jf.SearchCatalog(ctx, req.Value)
+		case "libraries":
+			libs, err := e.jf.GetLibraries(ctx)
 			if err != nil {
 				return map[string]interface{}{"ok": false, "error": err.Error()}
 			}
-			return map[string]interface{}{"ok": true, "items": items}
+			return map[string]interface{}{"ok": true, "libraries": libs}
+		case "search":
+			query, libraryID, sortMode, startIdx, lim := parseCatalogSearchInput(req.Value)
+			res, err := e.jf.SearchCatalogPage(ctx, query, libraryID, sortMode, startIdx, lim)
+			if err != nil {
+				return map[string]interface{}{"ok": false, "error": err.Error()}
+			}
+			return map[string]interface{}{
+				"ok":          true,
+				"items":       res.Items,
+				"total_count": res.TotalCount,
+				"start_index": res.StartIndex,
+				"limit":       res.Limit,
+			}
 		case "seasons":
 			seasons, err := e.jf.GetSeasons(ctx, req.Value)
 			if err != nil {
