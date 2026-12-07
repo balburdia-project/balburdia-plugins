@@ -105,7 +105,10 @@ func TestBuildTranscodeStreamURL(t *testing.T) {
 	if q.Get("DeviceId") != "balburdia-watch-dev1" || q.Get("PlaySessionId") != "bw_1" {
 		t.Fatalf("expected DeviceId and PlaySessionId in URL, got device=%q session=%q", q.Get("DeviceId"), q.Get("PlaySessionId"))
 	}
-	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "5000000" {
+	if q.Get("CopyTimestamps") != "false" {
+		t.Fatalf("expected CopyTimestamps=false, got %q", q.Get("CopyTimestamps"))
+	}
+	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "4000000" {
 		t.Fatalf("unexpected quality params: height=%s bitrate=%s", q.Get("MaxHeight"), q.Get("VideoBitrate"))
 	}
 	if q.Get("SubtitleMethod") != "Encode" || q.Get("SubtitleStreamIndex") != "3" {

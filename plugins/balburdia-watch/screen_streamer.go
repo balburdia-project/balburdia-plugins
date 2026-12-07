@@ -647,10 +647,10 @@ func (ss *ScreenStreamer) StreamAV(
 	if fps != 30 {
 		fps = 24
 	}
-	gop := fps * 2
+	gop := fps
 	frameDur := time.Second / time.Duration(fps)
 	bitrateStr := strconv.Itoa(prof.VideoBitrate)
-	bufSizeStr := strconv.Itoa(prof.VideoBitrate * 2)
+	bufSizeStr := strconv.Itoa(prof.VideoBitrate)
 
 	videoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -672,6 +672,9 @@ func (ss *ScreenStreamer) StreamAV(
 	go func() {
 		conn, acceptErr := videoLn.Accept()
 		if acceptErr == nil {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
 			videoAcceptCh <- conn
 		} else {
 			close(videoAcceptCh)
@@ -680,6 +683,9 @@ func (ss *ScreenStreamer) StreamAV(
 	go func() {
 		conn, acceptErr := audioLn.Accept()
 		if acceptErr == nil {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
 			audioAcceptCh <- conn
 		} else {
 			close(audioAcceptCh)
@@ -689,6 +695,11 @@ func (ss *ScreenStreamer) StreamAV(
 	ingestArgs := []string{
 		"-hide_banner",
 		"-loglevel", "error",
+		"-fflags", "+nobuffer+genpts",
+		"-flags", "+low_delay",
+		"-probesize", "524288",
+		"-analyzeduration", "1500000",
+		"-thread_queue_size", "1024",
 		"-headers", fmt.Sprintf("Authorization: %s\r\nX-Emby-Token: %s\r\nCache-Control: no-cache\r\n", buildJellyfinAuthHeader(apiKey, deviceID), strings.TrimSpace(apiKey)),
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
@@ -696,11 +707,12 @@ func (ss *ScreenStreamer) StreamAV(
 		"-re",
 		"-i", streamURL,
 		"-map", "0:v:0",
+		"-vf", fmt.Sprintf("scale=-2:'min(%d,ih)'", prof.MaxHeight),
 		"-c:v", "libx264",
 		"-preset", "ultrafast",
 		"-tune", "zerolatency",
 		"-profile:v", "baseline",
-		"-level", "3.1",
+		"-level", "4.1",
 		"-pix_fmt", "yuv420p",
 		"-slices", "1",
 		"-g", strconv.Itoa(gop),
@@ -710,10 +722,14 @@ func (ss *ScreenStreamer) StreamAV(
 		"-b:v", bitrateStr,
 		"-maxrate", bitrateStr,
 		"-bufsize", bufSizeStr,
+		"-vsync", "cfr",
 		"-r", strconv.Itoa(fps),
+		"-avoid_negative_ts", "make_zero",
+		"-max_muxing_queue_size", "1024",
 		"-f", "h264",
 		videoTCPURL,
 		"-map", "0:a:0?",
+		"-af", "aresample=async=1:min_hard_comp=0.100000:first_pts=0",
 		"-ac", "2",
 		"-ar", "48000",
 		"-f", "s16le",
@@ -723,6 +739,10 @@ func (ss *ScreenStreamer) StreamAV(
 	opusEncArgs := []string{
 		"-hide_banner",
 		"-loglevel", "error",
+		"-fflags", "+nobuffer",
+		"-flags", "+low_delay",
+		"-probesize", "32",
+		"-analyzeduration", "0",
 		"-f", "s16le",
 		"-ar", "48000",
 		"-ac", "2",
@@ -791,27 +811,63 @@ func (ss *ScreenStreamer) StreamAV(
 	}()
 
 	var videoConn, audioConn net.Conn
-	select {
-	case videoConn = <-videoAcceptCh:
-	case <-ctx.Done():
-		return false, nil
-	case <-time.After(20 * time.Second):
-		errMsg := strings.TrimSpace(ingestStderr.String())
-		if errMsg != "" {
-			return false, fmt.Errorf("timeout ao abrir video do Jellyfin: %s", errMsg)
+	openTimer := time.NewTimer(45 * time.Second)
+	defer openTimer.Stop()
+
+	vCh := videoAcceptCh
+	aCh := audioAcceptCh
+	for videoConn == nil {
+		select {
+		case conn, ok := <-vCh:
+			if !ok {
+				vCh = nil
+				break
+			}
+			videoConn = conn
+			vCh = nil
+		case conn, ok := <-aCh:
+			if ok {
+				audioConn = conn
+			}
+			aCh = nil
+		case <-ctx.Done():
+			if audioConn != nil {
+				_ = audioConn.Close()
+			}
+			return false, nil
+		case <-openTimer.C:
+			if audioConn != nil {
+				_ = audioConn.Close()
+			}
+			errMsg := strings.TrimSpace(ingestStderr.String())
+			if errMsg != "" {
+				return false, fmt.Errorf("timeout ao abrir video do Jellyfin: %s", errMsg)
+			}
+			return false, fmt.Errorf("timeout ao abrir video do Jellyfin")
 		}
-		return false, fmt.Errorf("timeout ao abrir video do Jellyfin")
+		if vCh == nil && videoConn == nil {
+			break
+		}
 	}
 	if videoConn == nil {
+		if audioConn != nil {
+			_ = audioConn.Close()
+		}
 		return false, fmt.Errorf("conexao de video fechada antes de iniciar")
 	}
 	defer videoConn.Close()
 
-	select {
-	case audioConn = <-audioAcceptCh:
-	case <-time.After(1 * time.Second):
-		// Some files might not have an audio stream
-		audioConn = nil
+	if audioConn == nil && aCh != nil {
+		select {
+		case conn, ok := <-aCh:
+			if ok {
+				audioConn = conn
+			}
+		case <-ctx.Done():
+			return false, nil
+		case <-time.After(1500 * time.Millisecond):
+			// Some files might not have an audio stream
+		}
 	}
 	if audioConn != nil {
 		defer audioConn.Close()
@@ -916,10 +972,15 @@ func (ss *ScreenStreamer) StreamAV(
 	// 2. H.264 Annex-B Access Unit WebRTC sender + progress tracking
 	var frameCount int64
 	lastReportedSec := startSec
+	var lastVideoWrite time.Time
 	videoErr := splitH264AccessUnits(videoConn, func(au []byte) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if !lastVideoWrite.IsZero() && time.Since(lastVideoWrite) < frameDur/3 {
+			time.Sleep(frameDur / 2)
+		}
+		lastVideoWrite = time.Now()
 		if wErr := videoTrack.WriteSample(media.Sample{
 			Data:     au,
 			Duration: frameDur,

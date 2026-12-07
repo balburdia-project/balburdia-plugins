@@ -110,7 +110,7 @@
     {
       "id": "balburdia-watch",
       "name": "Balburdia Watch",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "description": "Plugin independente nao oficial para assistir filmes e series em grupo na sala de voz, conectado ao seu proprio servidor Jellyfin com selecao de qualidade, audio e legendas.",
       "description_en": "Independent unofficial watch-party plugin for streaming movies and series to the voice room screen directly from your own Jellyfin server with quality, audio, and subtitle controls.",
       "author": "Balburdia Project",
@@ -122,15 +122,15 @@
       "binary_name": "balburdia-watch",
       "download_urls": {
         "linux_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.3/balburdia-watch-linux-amd64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.4/balburdia-watch-linux-amd64.tar.gz",
           "sha256": ""
         },
         "linux_arm64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.3/balburdia-watch-linux-arm64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.4/balburdia-watch-linux-arm64.tar.gz",
           "sha256": ""
         },
         "windows_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.3/balburdia-watch-windows-amd64.zip",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.4/balburdia-watch-windows-amd64.zip",
           "sha256": ""
         }
       },
@@ -183,9 +183,9 @@
           "default": "720p",
           "options": [
             { "value": "480p", "label": "480p (1,5 Mbps - mais leve)", "label_en": "480p (1.5 Mbps - lightweight)" },
-            { "value": "720p", "label": "720p (3 Mbps - recomendado)", "label_en": "720p (3 Mbps - recommended)" },
-            { "value": "1080p", "label": "1080p (5 Mbps)", "label_en": "1080p (5 Mbps)" },
-            { "value": "1080p_high", "label": "1080p Alta (8 Mbps)", "label_en": "1080p High (8 Mbps)" }
+            { "value": "720p", "label": "720p (2,5 Mbps - recomendado)", "label_en": "720p (2.5 Mbps - recommended)" },
+            { "value": "1080p", "label": "1080p (4 Mbps)", "label_en": "1080p (4 Mbps)" },
+            { "value": "1080p_high", "label": "1080p Alta (6 Mbps)", "label_en": "1080p High (6 Mbps)" }
           ]
         },
         {

@@ -25,9 +25,9 @@ type QualityProfile struct {
 
 var qualityProfiles = map[string]QualityProfile{
 	"480p":       {MaxHeight: 480, VideoBitrate: 1500000, Label: "480p"},
-	"720p":       {MaxHeight: 720, VideoBitrate: 3000000, Label: "720p"},
-	"1080p":      {MaxHeight: 1080, VideoBitrate: 5000000, Label: "1080p"},
-	"1080p_high": {MaxHeight: 1080, VideoBitrate: 8000000, Label: "1080p High"},
+	"720p":       {MaxHeight: 720, VideoBitrate: 2500000, Label: "720p"},
+	"1080p":      {MaxHeight: 1080, VideoBitrate: 4000000, Label: "1080p"},
+	"1080p_high": {MaxHeight: 1080, VideoBitrate: 6000000, Label: "1080p High"},
 }
 
 func resolveQualityProfile(q string) (string, QualityProfile) {
@@ -622,6 +622,7 @@ func BuildTranscodeStreamURL(
 
 	q := url.Values{}
 	q.Set("Static", "false")
+	q.Set("CopyTimestamps", "false")
 	if strings.TrimSpace(mediaSourceID) != "" {
 		q.Set("MediaSourceId", strings.TrimSpace(mediaSourceID))
 	}
