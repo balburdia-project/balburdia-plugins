@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/pion/webrtc/v4/pkg/media/oggreader"
@@ -55,6 +56,8 @@ type ScreenStreamer struct {
 	pauseCancel        context.CancelFunc
 	pauseDone          chan struct{}
 
+	pauseGen              atomic.Int64
+	lastPLISent           atomic.Int64
 	volumePercent         atomic.Int32
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
 }
@@ -223,16 +226,67 @@ func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
 		return err
 	}
 
-	if _, err := pubPC.AddTrack(videoTrack); err != nil {
+	videoSender, err := pubPC.AddTrack(videoTrack)
+	if err != nil {
 		_ = pubPC.Close()
 		_ = wsConn.Close()
 		return err
 	}
-	if _, err := pubPC.AddTrack(audioTrack); err != nil {
+	audioSender, err := pubPC.AddTrack(audioTrack)
+	if err != nil {
 		_ = pubPC.Close()
 		_ = wsConn.Close()
 		return err
 	}
+
+	go func(sender *webrtc.RTPSender) {
+		for {
+			if _, _, rErr := sender.ReadRTCP(); rErr != nil {
+				return
+			}
+		}
+	}(audioSender)
+
+	go func(sender *webrtc.RTPSender, vt *webrtc.TrackLocalStaticSample) {
+		for {
+			pkts, _, rErr := sender.ReadRTCP()
+			if rErr != nil {
+				return
+			}
+			needsIDR := false
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					needsIDR = true
+				}
+				if needsIDR {
+					break
+				}
+			}
+			if !needsIDR {
+				continue
+			}
+			nowMs := time.Now().UnixMilli()
+			prevMs := ss.lastPLISent.Load()
+			if nowMs-prevMs < 500 || !ss.lastPLISent.CompareAndSwap(prevMs, nowMs) {
+				continue
+			}
+			ss.mu.Lock()
+			var idr []byte
+			if len(ss.lastIDR) > 0 && !ss.closing {
+				idr = make([]byte, len(ss.lastIDR))
+				copy(idr, ss.lastIDR)
+			}
+			ss.mu.Unlock()
+			if len(idr) == 0 {
+				continue
+			}
+			if ss.streamMu.TryLock() {
+				_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second / 30})
+				ss.streamMu.Unlock()
+			}
+		}
+	}(videoSender, videoTrack)
 
 	answerCh := make(chan string, 1)
 	iceConnectedCh := make(chan struct{})
@@ -472,6 +526,18 @@ func (ss *ScreenStreamer) readWSLoop(conn *websocket.Conn, pubPC *webrtc.PeerCon
 	}
 }
 
+// BeginPlaybackEpoch advances the playback/pause generation token so stale pause requests exit without acting.
+func (ss *ScreenStreamer) BeginPlaybackEpoch() int64 {
+	return ss.pauseGen.Add(1)
+}
+
+// ClearLastIDR clears any cached keyframe so a new track or resolution cannot replay an old frame.
+func (ss *ScreenStreamer) ClearLastIDR() {
+	ss.mu.Lock()
+	ss.lastIDR = nil
+	ss.mu.Unlock()
+}
+
 // StopPauseLoop stops any active paused frozen-frame and silence refresher and waits for exit.
 func (ss *ScreenStreamer) StopPauseLoop() {
 	ss.mu.Lock()
@@ -488,12 +554,22 @@ func (ss *ScreenStreamer) StopPauseLoop() {
 	}
 }
 
-// StartPauseLoop repeats the last IDR keyframe at 1 FPS and sends 20ms Opus silence frames while paused
-// so viewers keep seeing a frozen frame and browser WebRTC audio buffers stay healthy across resume.
+// StartPauseLoop repeats the last IDR keyframe at 1 FPS and sends 20ms Opus silence frames while paused.
 func (ss *ScreenStreamer) StartPauseLoop() {
+	ss.StartPauseLoopForEpoch(ss.pauseGen.Load())
+}
+
+// StartPauseLoopForEpoch starts the paused frozen-frame/silence refresher only if epoch matches the current playback generation.
+func (ss *ScreenStreamer) StartPauseLoopForEpoch(epoch int64) {
+	if ss.pauseGen.Load() != epoch {
+		return
+	}
 	ss.StopPauseLoop()
+	if ss.pauseGen.Load() != epoch {
+		return
+	}
 	ss.mu.Lock()
-	if len(ss.lastIDR) == 0 || ss.videoTrack == nil || ss.closing {
+	if len(ss.lastIDR) == 0 || ss.videoTrack == nil || ss.closing || ss.pauseGen.Load() != epoch {
 		ss.mu.Unlock()
 		return
 	}
@@ -514,7 +590,7 @@ func (ss *ScreenStreamer) StartPauseLoop() {
 
 		// Emit one immediate keyframe when entering pause so the frozen scene stays crisp.
 		ss.streamMu.Lock()
-		if pCtx.Err() == nil {
+		if pCtx.Err() == nil && ss.pauseGen.Load() == epoch {
 			_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
 		}
 		ss.streamMu.Unlock()
@@ -525,13 +601,16 @@ func (ss *ScreenStreamer) StartPauseLoop() {
 			case <-pCtx.Done():
 				return
 			case <-ticker.C:
+				if ss.pauseGen.Load() != epoch {
+					return
+				}
 				tickCount++
 				emitVideo := tickCount%50 == 0
 				if !emitVideo && at == nil {
 					continue
 				}
 				ss.streamMu.Lock()
-				if pCtx.Err() != nil {
+				if pCtx.Err() != nil || ss.pauseGen.Load() != epoch {
 					ss.streamMu.Unlock()
 					return
 				}
@@ -841,6 +920,75 @@ func startLocalStreamAuthProxy(
 	return fmt.Sprintf("http://%s%s", ln.Addr().String(), secretPath), closeFn, nil
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int) []string {
+	if fps != 30 {
+		fps = 24
+	}
+	gop := fps
+	bitrateStr := strconv.Itoa(videoBitrate)
+	bufSizeStr := strconv.Itoa(videoBitrate)
+	vf := fmt.Sprintf("setpts=PTS-STARTPTS,scale=-2:'min(%d,ih)'", maxHeight)
+	af := "asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0"
+
+	return []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-fflags", "+genpts",
+		"-probesize", "2097152",
+		"-analyzeduration", "4000000",
+		"-thread_queue_size", "1024",
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+		"-i", localStreamURL,
+		"-map", "0:v:0",
+		"-vf", vf,
+		"-c:v", "libx264",
+		"-preset", "ultrafast",
+		"-tune", "zerolatency",
+		"-profile:v", "baseline",
+		"-level", "4.1",
+		"-pix_fmt", "yuv420p",
+		"-slices", "1",
+		"-g", strconv.Itoa(gop),
+		"-keyint_min", strconv.Itoa(gop),
+		"-sc_threshold", "0",
+		"-x264-params", "repeat-headers=1",
+		"-b:v", bitrateStr,
+		"-maxrate", bitrateStr,
+		"-bufsize", bufSizeStr,
+		"-vsync", "cfr",
+		"-r", strconv.Itoa(fps),
+		"-avoid_negative_ts", "make_zero",
+		"-max_muxing_queue_size", "1024",
+		"-f", "h264",
+		videoTCPURL,
+		"-map", "0:a:0?",
+		"-af", af,
+		"-ac", "2",
+		"-ar", "48000",
+		"-f", "s16le",
+		audioTCPURL,
+	}
+}
+
 // StreamAV launches a single synchronized FFmpeg transcode/ingest reader from Jellyfin and feeds
 // H.264 video frames + real-time gain-adjusted Opus audio frames into WebRTC.
 func (ss *ScreenStreamer) StreamAV(
@@ -850,6 +998,7 @@ func (ss *ScreenStreamer) StreamAV(
 	onFirstFrame func(),
 	onProgressSec func(sec int),
 ) (finishedNormally bool, err error) {
+	ss.BeginPlaybackEpoch()
 	ss.StopPauseLoop()
 	ss.streamMu.Lock()
 	defer ss.streamMu.Unlock()
@@ -864,6 +1013,11 @@ func (ss *ScreenStreamer) StreamAV(
 	ss.mu.Lock()
 	videoTrack := ss.videoTrack
 	audioTrack := ss.audioTrack
+	var cachedIDR []byte
+	if len(ss.lastIDR) > 0 {
+		cachedIDR = make([]byte, len(ss.lastIDR))
+		copy(cachedIDR, ss.lastIDR)
+	}
 	ss.mu.Unlock()
 	if videoTrack == nil || audioTrack == nil {
 		return false, fmt.Errorf("tracks WebRTC de tela nao inicializadas")
@@ -903,6 +1057,49 @@ func (ss *ScreenStreamer) StreamAV(
 		}
 	}()
 
+	// Keep the last video keyframe refreshed while FFmpeg opens/rebases a slow seek stream.
+	seekVideoCtx, seekVideoCancel := context.WithCancel(streamCtx)
+	seekVideoDone := make(chan struct{})
+	var stopSeekVideoOnce sync.Once
+	stopSeekVideoKeepalive := func() {
+		stopSeekVideoOnce.Do(func() {
+			seekVideoCancel()
+			<-seekVideoDone
+		})
+	}
+	defer stopSeekVideoKeepalive()
+
+	if len(cachedIDR) > 0 {
+		go func(idr []byte) {
+			defer close(seekVideoDone)
+			select {
+			case <-seekVideoCtx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			if wErr := videoTrack.WriteSample(media.Sample{Data: idr, Duration: time.Second}); wErr != nil {
+				return
+			}
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-seekVideoCtx.Done():
+					return
+				case <-ticker.C:
+					if seekVideoCtx.Err() != nil {
+						return
+					}
+					if wErr := videoTrack.WriteSample(media.Sample{Data: idr, Duration: time.Second}); wErr != nil {
+						return
+					}
+				}
+			}
+		}(cachedIDR)
+	} else {
+		close(seekVideoDone)
+	}
+
 	ffmpegPath := findFFmpegBinary()
 	if ffmpegPath == "" {
 		return false, fmt.Errorf("ffmpeg nao encontrado no servidor")
@@ -912,10 +1109,7 @@ func (ss *ScreenStreamer) StreamAV(
 	if fps != 30 {
 		fps = 24
 	}
-	gop := fps
 	frameDur := time.Second / time.Duration(fps)
-	bitrateStr := strconv.Itoa(prof.VideoBitrate)
-	bufSizeStr := strconv.Itoa(prof.VideoBitrate)
 
 	videoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -963,47 +1157,7 @@ func (ss *ScreenStreamer) StreamAV(
 	}
 	defer closeProxy()
 
-	ingestArgs := []string{
-		"-hide_banner",
-		"-loglevel", "error",
-		"-fflags", "+nobuffer+genpts",
-		"-flags", "+low_delay",
-		"-probesize", "524288",
-		"-analyzeduration", "1500000",
-		"-thread_queue_size", "1024",
-		"-reconnect", "1",
-		"-reconnect_streamed", "1",
-		"-reconnect_delay_max", "5",
-		"-i", localStreamURL,
-		"-map", "0:v:0",
-		"-vf", fmt.Sprintf("scale=-2:'min(%d,ih)'", prof.MaxHeight),
-		"-c:v", "libx264",
-		"-preset", "ultrafast",
-		"-tune", "zerolatency",
-		"-profile:v", "baseline",
-		"-level", "4.1",
-		"-pix_fmt", "yuv420p",
-		"-slices", "1",
-		"-g", strconv.Itoa(gop),
-		"-keyint_min", strconv.Itoa(gop),
-		"-sc_threshold", "0",
-		"-x264-params", "repeat-headers=1",
-		"-b:v", bitrateStr,
-		"-maxrate", bitrateStr,
-		"-bufsize", bufSizeStr,
-		"-vsync", "cfr",
-		"-r", strconv.Itoa(fps),
-		"-avoid_negative_ts", "make_zero",
-		"-max_muxing_queue_size", "1024",
-		"-f", "h264",
-		videoTCPURL,
-		"-map", "0:a:0?",
-		"-af", "aresample=async=1000",
-		"-ac", "2",
-		"-ar", "48000",
-		"-f", "s16le",
-		audioTCPURL,
-	}
+	ingestArgs := buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps)
 
 	opusEncArgs := []string{
 		"-hide_banner",
@@ -1027,7 +1181,7 @@ func (ss *ScreenStreamer) StreamAV(
 	}
 
 	cmdIngest := exec.Command(ffmpegPath, ingestArgs...)
-	var ingestStderr bytes.Buffer
+	var ingestStderr syncBuffer
 	cmdIngest.Stderr = &ingestStderr
 
 	cmdOpus := exec.Command(ffmpegPath, opusEncArgs...)
@@ -1251,8 +1405,26 @@ func (ss *ScreenStreamer) StreamAV(
 					select {
 					case <-clockReadyCh:
 						nextAudioAt = baseClock
-					case <-time.After(2 * time.Second):
+					case <-time.After(4 * time.Second):
 						nextAudioAt = setBaseClock()
+						log.Printf("[balburdia-watch] [stream] Aviso: audio iniciou antes do primeiro quadro de video (aguardando video)")
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							select {
+							case <-videoReadyCh:
+							case <-streamCtx.Done():
+							case <-time.After(10 * time.Second):
+								if streamCtx.Err() == nil {
+									errDetail := strings.TrimSpace(ingestStderr.String())
+									if errDetail != "" {
+										log.Printf("[balburdia-watch] [stream] Aviso: video sem primeiro quadro 10s apos audio (%s)", errDetail)
+									} else {
+										log.Printf("[balburdia-watch] [stream] Aviso: video sem primeiro quadro 10s apos audio")
+									}
+								}
+							}
+						}()
 					case <-streamCtx.Done():
 						return
 					}
@@ -1311,6 +1483,7 @@ func (ss *ScreenStreamer) StreamAV(
 			}
 			nextVideoAt = setBaseClock()
 			videoClockStarted = true
+			stopSeekVideoKeepalive()
 		} else {
 			if now := time.Now(); now.Sub(nextVideoAt) > 3*frameDur {
 				nextVideoAt = now

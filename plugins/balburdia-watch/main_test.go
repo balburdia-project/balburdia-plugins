@@ -313,3 +313,59 @@ func TestParseCatalogSearchInput(t *testing.T) {
 	}
 }
 
+func TestBuildIngestFFmpegArgs(t *testing.T) {
+	args := buildIngestFFmpegArgs("http://127.0.0.1:9999/stream/abc", "tcp://127.0.0.1:10001", "tcp://127.0.0.1:10002", 1080, 4000000, 30)
+	joined := strings.Join(args, " ")
+
+	if strings.Contains(joined, "nobuffer") {
+		t.Fatalf("ingest args must not contain nobuffer flag (breaks initial IDR probing on Matroska): %s", joined)
+	}
+	if !strings.Contains(joined, "-fflags +genpts") {
+		t.Fatalf("expected -fflags +genpts in ingest args, got: %s", joined)
+	}
+	inputIdx := -1
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-i" {
+			inputIdx = i
+			break
+		}
+	}
+	if inputIdx <= 0 {
+		t.Fatalf("expected -i argument in ingest args")
+	}
+	preInput := strings.Join(args[:inputIdx], " ")
+	if strings.Contains(preInput, "low_delay") {
+		t.Fatalf("did not expect -flags +low_delay before -i: %s", preInput)
+	}
+	if !strings.Contains(preInput, "-probesize 2097152") || !strings.Contains(preInput, "-analyzeduration 4000000") {
+		t.Fatalf("expected bumped -probesize 2097152 and -analyzeduration 4000000 before -i: %s", preInput)
+	}
+	if !strings.Contains(joined, "-vf setpts=PTS-STARTPTS,scale=-2:'min(1080,ih)'") {
+		t.Fatalf("expected setpts=PTS-STARTPTS video filter, got: %s", joined)
+	}
+	if !strings.Contains(joined, "-af asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0") {
+		t.Fatalf("expected asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0 audio filter, got: %s", joined)
+	}
+}
+
+func TestPauseEpochInvalidatesStalePauseLoop(t *testing.T) {
+	ss := NewScreenStreamer("http://127.0.0.1:8080", "tok", "bot1", 80, nil)
+	ss.mu.Lock()
+	ss.lastIDR = []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88}
+	ss.mu.Unlock()
+
+	staleEpoch := ss.BeginPlaybackEpoch()
+	_ = ss.BeginPlaybackEpoch()
+
+	ss.StartPauseLoopForEpoch(staleEpoch)
+
+	ss.mu.Lock()
+	hasPauseLoop := ss.pauseCancel != nil || ss.pauseDone != nil
+	ss.mu.Unlock()
+	if hasPauseLoop {
+		ss.StopPauseLoop()
+		t.Fatalf("expected stale pause epoch not to start pause loop")
+	}
+}
+
+

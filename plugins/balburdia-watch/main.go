@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.7"
+const pluginVersion = "0.1.8"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -682,8 +682,12 @@ func (e *WatchEngine) startCurrentTrackLocked(startSec int, preserveSelectedStre
 		startSec = max(0, e.current.DurationSec-1)
 	}
 
+	e.streamer.BeginPlaybackEpoch()
 	e.cancelIdleTimerLocked()
 	e.stopPlaybackLocked()
+	if !preserveSelectedStreams {
+		e.streamer.ClearLastIDR()
+	}
 
 	if !preserveSelectedStreams || !hasTrackIndex(e.current.AudioStreams, e.audioIndex) {
 		e.audioIndex = selectPreferredTrackIndex(e.current.AudioStreams, e.cfg.PreferredAudioLang, true)
@@ -1327,12 +1331,13 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 		if !e.isPaused {
 			savedSec := e.snapshotCurrentElapsedLocked()
 			e.stopPlaybackLocked()
+			pauseEpoch := e.streamer.BeginPlaybackEpoch()
 			e.isPaused = true
 			e.isPlaying = false
 			e.elapsedSec = savedSec
 			e.statusNote = "Transmissao pausada por " + reqBy
 			e.mu.Unlock()
-			e.streamer.StartPauseLoop()
+			e.streamer.StartPauseLoopForEpoch(pauseEpoch)
 			_ = e.syncPlayerMessage()
 			return map[string]interface{}{"ok": true}
 		}
@@ -1387,6 +1392,7 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 		e.quality = qKey
 		if e.current != nil {
 			curSec := e.snapshotCurrentElapsedLocked()
+			e.streamer.ClearLastIDR()
 			e.statusNote = "Qualidade alterada para " + prof.Label
 			e.startCurrentTrackLocked(curSec, true)
 		} else {
