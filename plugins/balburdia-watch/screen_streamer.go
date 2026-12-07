@@ -1,0 +1,964 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/url"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+	"github.com/pion/webrtc/v4/pkg/media/oggreader"
+)
+
+type ScreenStreamer struct {
+	apiURL    string
+	botToken  string
+	botUserID string
+
+	mu              sync.Mutex
+	wsMu            sync.Mutex
+	wsConn          *websocket.Conn
+	pubPC           *webrtc.PeerConnection
+	videoTrack      *webrtc.TrackLocalStaticSample
+	audioTrack      *webrtc.TrackLocalStaticSample
+	channelID       string
+	channelName     string
+	answerCh        chan string
+	pendingIce      []webrtc.ICECandidateInit
+	remoteDescReady bool
+	iceConnectedCh  chan struct{}
+	iceClosedOnce      bool
+	botSeenInRoom      bool
+	closing            bool
+	screenTrackRemoved bool
+
+	volumePercent         atomic.Int32
+	onRoomOccupancyChange func(botPresent bool, humanCount int)
+}
+
+func NewScreenStreamer(
+	apiURL, botToken, botUserID string,
+	defaultVolume int,
+	onRoomOccupancyChange func(botPresent bool, humanCount int),
+) *ScreenStreamer {
+	if defaultVolume < 10 {
+		defaultVolume = 80
+	}
+	ss := &ScreenStreamer{
+		apiURL:                strings.TrimRight(apiURL, "/"),
+		botToken:              botToken,
+		botUserID:             botUserID,
+		onRoomOccupancyChange: onRoomOccupancyChange,
+	}
+	ss.volumePercent.Store(int32(defaultVolume))
+	return ss
+}
+
+func (ss *ScreenStreamer) SetVolume(vol int) {
+	if vol < 10 {
+		vol = 10
+	}
+	if vol > 150 {
+		vol = 150
+	}
+	ss.volumePercent.Store(int32(vol))
+}
+
+func (ss *ScreenStreamer) buildWSURL() string {
+	wsBase := ss.apiURL
+	if strings.HasPrefix(wsBase, "https://") {
+		wsBase = "wss://" + strings.TrimPrefix(wsBase, "https://")
+	} else if strings.HasPrefix(wsBase, "http://") {
+		wsBase = "ws://" + strings.TrimPrefix(wsBase, "http://")
+	}
+	return fmt.Sprintf("%s/ws?token=%s", wsBase, url.QueryEscape(ss.botToken))
+}
+
+func (ss *ScreenStreamer) sendWSJSON(msg interface{}) error {
+	ss.wsMu.Lock()
+	defer ss.wsMu.Unlock()
+	if ss.wsConn == nil {
+		return fmt.Errorf("websocket nao conectado")
+	}
+	return ss.wsConn.WriteJSON(msg)
+}
+
+func (ss *ScreenStreamer) SendScreenShareState(channelID string, sharing bool) {
+	if strings.TrimSpace(channelID) == "" {
+		return
+	}
+	ss.mu.Lock()
+	if !sharing {
+		ss.screenTrackRemoved = true
+	} else {
+		ss.screenTrackRemoved = false
+	}
+	ss.mu.Unlock()
+	payload := map[string]interface{}{
+		"channel_id":  channelID,
+		"is_muted":    false,
+		"is_deafened": true,
+		"has_screen":  sharing,
+		"has_camera":  false,
+	}
+	if sharing && ss.botUserID != "" {
+		payload["screen_stream_id"] = "screen_" + ss.botUserID
+	}
+	_ = ss.sendWSJSON(map[string]interface{}{
+		"type":    "voice_update",
+		"payload": payload,
+	})
+}
+
+func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
+	ss.mu.Lock()
+	alreadySame := ss.channelID == channelID &&
+		!ss.screenTrackRemoved &&
+		ss.pubPC != nil &&
+		ss.videoTrack != nil &&
+		ss.audioTrack != nil &&
+		ss.pubPC.ConnectionState() != webrtc.PeerConnectionStateClosed &&
+		ss.pubPC.ConnectionState() != webrtc.PeerConnectionStateFailed
+	ss.mu.Unlock()
+
+	if alreadySame {
+		ss.SendScreenShareState(channelID, true)
+		return nil
+	}
+
+	ss.Disconnect()
+
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 10 * time.Second,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: strings.HasPrefix(ss.apiURL, "https://127.0.0.1") || strings.HasPrefix(ss.apiURL, "https://localhost"),
+		},
+	}
+	wsConn, resp, err := dialer.Dial(ss.buildWSURL(), nil)
+	if err != nil {
+		if resp != nil {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			return fmt.Errorf("falha ao conectar WS de voz (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		return fmt.Errorf("falha ao conectar WS de voz: %w", err)
+	}
+
+	settingEngine := webrtc.SettingEngine{}
+	settingEngine.SetIncludeLoopbackCandidate(true)
+	mediaEngine := &webrtc.MediaEngine{}
+	if err := mediaEngine.RegisterDefaultCodecs(); err != nil {
+		_ = wsConn.Close()
+		return err
+	}
+	api := webrtc.NewAPI(
+		webrtc.WithMediaEngine(mediaEngine),
+		webrtc.WithSettingEngine(settingEngine),
+	)
+
+	webrtcCfg := webrtc.Configuration{
+		ICEServers: []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		},
+	}
+	pubPC, err := api.NewPeerConnection(webrtcCfg)
+	if err != nil {
+		_ = wsConn.Close()
+		return err
+	}
+
+	videoTrack, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
+		"video_screen",
+		"screen_watch",
+	)
+	if err != nil {
+		_ = pubPC.Close()
+		_ = wsConn.Close()
+		return err
+	}
+
+	audioTrack, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{
+			MimeType:  webrtc.MimeTypeOpus,
+			ClockRate: 48000,
+			Channels:  2,
+		},
+		"audio_screen",
+		"screen_watch",
+	)
+	if err != nil {
+		_ = pubPC.Close()
+		_ = wsConn.Close()
+		return err
+	}
+
+	if _, err := pubPC.AddTrack(videoTrack); err != nil {
+		_ = pubPC.Close()
+		_ = wsConn.Close()
+		return err
+	}
+	if _, err := pubPC.AddTrack(audioTrack); err != nil {
+		_ = pubPC.Close()
+		_ = wsConn.Close()
+		return err
+	}
+
+	answerCh := make(chan string, 1)
+	iceConnectedCh := make(chan struct{})
+
+	ss.mu.Lock()
+	ss.wsMu.Lock()
+	ss.wsConn = wsConn
+	ss.wsMu.Unlock()
+	ss.pubPC = pubPC
+	ss.videoTrack = videoTrack
+	ss.audioTrack = audioTrack
+	ss.channelID = channelID
+	ss.channelName = channelName
+	ss.answerCh = answerCh
+	ss.pendingIce = nil
+	ss.remoteDescReady = false
+	ss.iceConnectedCh = iceConnectedCh
+	ss.iceClosedOnce = false
+	ss.botSeenInRoom = false
+	ss.closing = false
+	ss.screenTrackRemoved = false
+	ss.mu.Unlock()
+
+	pubPC.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			return
+		}
+		_ = ss.sendWSJSON(map[string]interface{}{
+			"type": "voice_sfu_pub_candidate",
+			"payload": map[string]interface{}{
+				"channel_id": channelID,
+				"candidate":  c.ToJSON(),
+			},
+		})
+	})
+
+	pubPC.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
+		log.Printf("[balburdia-watch] ICE Pub state (%s): %s", channelID, state.String())
+		if state == webrtc.ICEConnectionStateConnected || state == webrtc.ICEConnectionStateCompleted {
+			ss.mu.Lock()
+			if !ss.iceClosedOnce && ss.iceConnectedCh != nil {
+				ss.iceClosedOnce = true
+				close(ss.iceConnectedCh)
+			}
+			ss.mu.Unlock()
+		}
+	})
+
+	go ss.readWSLoop(wsConn, pubPC, channelID)
+
+	go func(conn *websocket.Conn) {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			ss.wsMu.Lock()
+			active := ss.wsConn == conn
+			ss.wsMu.Unlock()
+			if !active {
+				return
+			}
+			_ = ss.sendWSJSON(map[string]interface{}{"type": "ping"})
+		}
+	}(wsConn)
+
+	// Join target voice channel with active screen share state
+	if err := ss.sendWSJSON(map[string]interface{}{
+		"type": "voice_join",
+		"payload": map[string]interface{}{
+			"channel_id":       channelID,
+			"is_muted":         false,
+			"is_deafened":      true,
+			"has_screen":       true,
+			"has_camera":       false,
+			"screen_stream_id": "screen_" + ss.botUserID,
+		},
+	}); err != nil {
+		ss.Disconnect()
+		return err
+	}
+
+	time.Sleep(150 * time.Millisecond)
+
+	offer, err := pubPC.CreateOffer(nil)
+	if err != nil {
+		ss.Disconnect()
+		return err
+	}
+	if err := pubPC.SetLocalDescription(offer); err != nil {
+		ss.Disconnect()
+		return err
+	}
+
+	if err := ss.sendWSJSON(map[string]interface{}{
+		"type": "voice_sfu_pub_offer",
+		"payload": map[string]interface{}{
+			"channel_id": channelID,
+			"sdp":        offer.SDP,
+			"track_types": map[string]string{
+				"video_screen": "screen",
+				"audio_screen": "screen_audio",
+			},
+			"stream_types": map[string]string{
+				"screen_watch": "screen",
+			},
+			"reset": true,
+		},
+	}); err != nil {
+		ss.Disconnect()
+		return err
+	}
+
+	var answerSDP string
+	select {
+	case answerSDP = <-answerCh:
+	case <-time.After(10 * time.Second):
+		ss.Disconnect()
+		return fmt.Errorf("tempo esgotado aguardando resposta WebRTC do servidor de voz")
+	}
+
+	if err := pubPC.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  answerSDP,
+	}); err != nil {
+		ss.Disconnect()
+		return err
+	}
+
+	ss.mu.Lock()
+	ss.remoteDescReady = true
+	bufferedICE := append([]webrtc.ICECandidateInit(nil), ss.pendingIce...)
+	ss.pendingIce = nil
+	ss.mu.Unlock()
+
+	for _, cand := range bufferedICE {
+		_ = pubPC.AddICECandidate(cand)
+	}
+
+	select {
+	case <-iceConnectedCh:
+	case <-time.After(10 * time.Second):
+		log.Printf("[balburdia-watch] Aviso: ICE ainda conectando ao iniciar stream em %s", channelID)
+	}
+
+	ss.SendScreenShareState(channelID, true)
+	return nil
+}
+
+func (ss *ScreenStreamer) readWSLoop(conn *websocket.Conn, pubPC *webrtc.PeerConnection, expectedChanID string) {
+	for {
+		_, msgBytes, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var env struct {
+			Type      string          `json:"type"`
+			ChannelID string          `json:"channel_id"`
+			Payload   json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(msgBytes, &env) != nil {
+			continue
+		}
+
+		switch env.Type {
+		case "voice_sfu_pub_answer":
+			if env.ChannelID != "" && env.ChannelID != expectedChanID {
+				continue
+			}
+			var p struct {
+				SDP string `json:"sdp"`
+			}
+			if json.Unmarshal(env.Payload, &p) == nil && p.SDP != "" {
+				ss.mu.Lock()
+				ch := ss.answerCh
+				ss.mu.Unlock()
+				if ch != nil {
+					select {
+					case ch <- p.SDP:
+					default:
+					}
+				}
+			}
+
+		case "voice_sfu_pub_candidate":
+			if env.ChannelID != "" && env.ChannelID != expectedChanID {
+				continue
+			}
+			var p struct {
+				Candidate webrtc.ICECandidateInit `json:"candidate"`
+			}
+			if json.Unmarshal(env.Payload, &p) == nil && p.Candidate.Candidate != "" {
+				ss.mu.Lock()
+				ready := ss.remoteDescReady && ss.pubPC == pubPC
+				if !ready && ss.pubPC == pubPC {
+					ss.pendingIce = append(ss.pendingIce, p.Candidate)
+				}
+				ss.mu.Unlock()
+				if ready {
+					_ = pubPC.AddICECandidate(p.Candidate)
+				}
+			}
+
+		case "voice_state_sync", "voice_rooms_state":
+			var p struct {
+				Rooms map[string][]struct {
+					UserID string `json:"user_id"`
+				} `json:"rooms"`
+			}
+			if json.Unmarshal(env.Payload, &p) == nil {
+				members := p.Rooms[expectedChanID]
+				botPresent := false
+				humanCount := 0
+				for _, m := range members {
+					if m.UserID == ss.botUserID {
+						botPresent = true
+					} else if m.UserID != "" {
+						humanCount++
+					}
+				}
+				ss.mu.Lock()
+				if botPresent {
+					ss.botSeenInRoom = true
+				}
+				seen := ss.botSeenInRoom
+				isClosing := ss.closing
+				ss.mu.Unlock()
+
+				if seen && !isClosing {
+					if ss.onRoomOccupancyChange != nil {
+						go ss.onRoomOccupancyChange(botPresent, humanCount)
+					}
+					if !botPresent {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func (ss *ScreenStreamer) Disconnect() {
+	ss.mu.Lock()
+	ss.closing = true
+	chanID := ss.channelID
+	pubPC := ss.pubPC
+	ss.channelID = ""
+	ss.channelName = ""
+	ss.pubPC = nil
+	ss.videoTrack = nil
+	ss.audioTrack = nil
+	ss.answerCh = nil
+	ss.remoteDescReady = false
+	ss.pendingIce = nil
+	ss.botSeenInRoom = false
+	ss.mu.Unlock()
+
+	if chanID != "" {
+		ss.SendScreenShareState(chanID, false)
+		_ = ss.sendWSJSON(map[string]interface{}{
+			"type": "voice_leave",
+			"payload": map[string]interface{}{
+				"channel_id": chanID,
+			},
+		})
+	}
+
+	ss.wsMu.Lock()
+	conn := ss.wsConn
+	ss.wsConn = nil
+	ss.wsMu.Unlock()
+
+	if pubPC != nil {
+		_ = pubPC.Close()
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func findFFmpegBinary() string {
+	if p, err := exec.LookPath("ffmpeg"); err == nil {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		for _, cand := range []string{
+			`C:\ffmpeg\bin\ffmpeg.exe`,
+			`C:\Program Files\ffmpeg\bin\ffmpeg.exe`,
+		} {
+			if _, err := exec.LookPath(cand); err == nil {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+// findAnnexBStartCode finds the index and byte length (3 or 4) of the next Annex-B start code.
+func findAnnexBStartCode(data []byte, from int) (idx int, prefixLen int) {
+	n := len(data)
+	for i := from; i+2 < n; i++ {
+		if data[i] == 0 && data[i+1] == 0 {
+			if data[i+2] == 1 {
+				return i, 3
+			}
+			if i+3 < n && data[i+2] == 0 && data[i+3] == 1 {
+				return i, 4
+			}
+		}
+	}
+	return -1, 0
+}
+
+// splitH264AccessUnits reads an Annex-B byte stream and calls onAU for each complete picture Access Unit.
+func splitH264AccessUnits(r io.Reader, onAU func([]byte) error) error {
+	br := bufio.NewReaderSize(r, 256*1024)
+	var acc []byte
+	var currentAU bytes.Buffer
+	hasVCL := false
+	readBuf := make([]byte, 64*1024)
+
+	flushAU := func() error {
+		if currentAU.Len() == 0 {
+			return nil
+		}
+		auCopy := make([]byte, currentAU.Len())
+		copy(auCopy, currentAU.Bytes())
+		currentAU.Reset()
+		hasVCL = false
+		return onAU(auCopy)
+	}
+
+	processNAL := func(nalWithPrefix []byte, prefixLen int) error {
+		if len(nalWithPrefix) <= prefixLen {
+			return nil
+		}
+		payload := nalWithPrefix[prefixLen:]
+		nalType := payload[0] & 0x1F
+		isVCL := nalType == 1 || nalType == 5
+		isHeader := nalType == 6 || nalType == 7 || nalType == 8 || nalType == 9
+
+		if hasVCL {
+			if isHeader {
+				if err := flushAU(); err != nil {
+					return err
+				}
+			} else if isVCL && len(payload) >= 2 && (payload[1]&0x80) != 0 {
+				if err := flushAU(); err != nil {
+					return err
+				}
+			}
+		}
+
+		currentAU.Write(nalWithPrefix)
+		if isVCL {
+			hasVCL = true
+		}
+		return nil
+	}
+
+	for {
+		n, rErr := br.Read(readBuf)
+		if n > 0 {
+			acc = append(acc, readBuf[:n]...)
+			for {
+				startIdx, startLen := findAnnexBStartCode(acc, 0)
+				if startIdx < 0 {
+					if len(acc) > 4 {
+						acc = acc[len(acc)-4:]
+					}
+					break
+				}
+				nextIdx, _ := findAnnexBStartCode(acc, startIdx+startLen)
+				if nextIdx < 0 {
+					if startIdx > 0 {
+						acc = acc[startIdx:]
+					}
+					break
+				}
+				if err := processNAL(acc[startIdx:nextIdx], startLen); err != nil {
+					return err
+				}
+				acc = acc[nextIdx:]
+			}
+		}
+		if rErr != nil {
+			if rErr == io.EOF {
+				if startIdx, startLen := findAnnexBStartCode(acc, 0); startIdx >= 0 && startIdx+startLen < len(acc) {
+					if err := processNAL(acc[startIdx:], startLen); err != nil {
+						return err
+					}
+				}
+				return flushAU()
+			}
+			return rErr
+		}
+	}
+}
+
+// StreamAV launches a single synchronized FFmpeg transcode/ingest reader from Jellyfin and feeds
+// H.264 video frames + real-time gain-adjusted Opus audio frames into WebRTC.
+func (ss *ScreenStreamer) StreamAV(
+	ctx context.Context,
+	streamURL, apiKey, quality string,
+	fps, startSec int,
+	onFirstFrame func(),
+	onProgressSec func(sec int),
+) (finishedNormally bool, err error) {
+	ss.mu.Lock()
+	videoTrack := ss.videoTrack
+	audioTrack := ss.audioTrack
+	ss.mu.Unlock()
+	if videoTrack == nil || audioTrack == nil {
+		return false, fmt.Errorf("tracks WebRTC de tela nao inicializadas")
+	}
+
+	ffmpegPath := findFFmpegBinary()
+	if ffmpegPath == "" {
+		return false, fmt.Errorf("ffmpeg nao encontrado no servidor")
+	}
+
+	_, prof := resolveQualityProfile(quality)
+	if fps != 30 {
+		fps = 24
+	}
+	gop := fps * 2
+	frameDur := time.Second / time.Duration(fps)
+	bitrateStr := strconv.Itoa(prof.VideoBitrate)
+	bufSizeStr := strconv.Itoa(prof.VideoBitrate * 2)
+
+	videoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return false, err
+	}
+	defer videoLn.Close()
+
+	audioLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return false, err
+	}
+	defer audioLn.Close()
+
+	videoTCPURL := fmt.Sprintf("tcp://%s", videoLn.Addr().String())
+	audioTCPURL := fmt.Sprintf("tcp://%s", audioLn.Addr().String())
+
+	videoAcceptCh := make(chan net.Conn, 1)
+	audioAcceptCh := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := videoLn.Accept()
+		if acceptErr == nil {
+			videoAcceptCh <- conn
+		} else {
+			close(videoAcceptCh)
+		}
+	}()
+	go func() {
+		conn, acceptErr := audioLn.Accept()
+		if acceptErr == nil {
+			audioAcceptCh <- conn
+		} else {
+			close(audioAcceptCh)
+		}
+	}()
+
+	ingestArgs := []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-headers", fmt.Sprintf("Authorization: %s\r\nX-Emby-Token: %s\r\n", buildJellyfinAuthHeader(apiKey), strings.TrimSpace(apiKey)),
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+		"-re",
+		"-i", streamURL,
+		"-map", "0:v:0",
+		"-c:v", "libx264",
+		"-preset", "ultrafast",
+		"-tune", "zerolatency",
+		"-profile:v", "baseline",
+		"-level", "3.1",
+		"-pix_fmt", "yuv420p",
+		"-slices", "1",
+		"-g", strconv.Itoa(gop),
+		"-keyint_min", strconv.Itoa(gop),
+		"-sc_threshold", "0",
+		"-x264-params", "repeat-headers=1",
+		"-b:v", bitrateStr,
+		"-maxrate", bitrateStr,
+		"-bufsize", bufSizeStr,
+		"-r", strconv.Itoa(fps),
+		"-f", "h264",
+		videoTCPURL,
+		"-map", "0:a:0?",
+		"-ac", "2",
+		"-ar", "48000",
+		"-f", "s16le",
+		audioTCPURL,
+	}
+
+	opusEncArgs := []string{
+		"-hide_banner",
+		"-loglevel", "error",
+		"-f", "s16le",
+		"-ar", "48000",
+		"-ac", "2",
+		"-i", "pipe:0",
+		"-c:a", "libopus",
+		"-b:a", "128k",
+		"-frame_duration", "20",
+		"-application", "audio",
+		"-page_duration", "20000",
+		"-flush_packets", "1",
+		"-f", "ogg",
+		"pipe:1",
+	}
+
+	cmdIngest := exec.Command(ffmpegPath, ingestArgs...)
+	var ingestStderr bytes.Buffer
+	cmdIngest.Stderr = &ingestStderr
+
+	cmdOpus := exec.Command(ffmpegPath, opusEncArgs...)
+	opusStdin, err := cmdOpus.StdinPipe()
+	if err != nil {
+		return false, err
+	}
+	opusStdout, err := cmdOpus.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	var opusStderr bytes.Buffer
+	cmdOpus.Stderr = &opusStderr
+
+	if err := cmdOpus.Start(); err != nil {
+		return false, fmt.Errorf("falha ao iniciar encoder opus ffmpeg: %w", err)
+	}
+	if err := cmdIngest.Start(); err != nil {
+		if cmdOpus.Process != nil {
+			_ = cmdOpus.Process.Kill()
+		}
+		_ = cmdOpus.Wait()
+		return false, fmt.Errorf("falha ao iniciar stream ffmpeg: %w", err)
+	}
+
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if cmdIngest.Process != nil {
+				_ = cmdIngest.Process.Kill()
+			}
+			if cmdOpus.Process != nil {
+				_ = cmdOpus.Process.Kill()
+			}
+		case <-doneWatch:
+		}
+	}()
+
+	defer func() {
+		close(doneWatch)
+		if cmdIngest.Process != nil {
+			_ = cmdIngest.Process.Kill()
+		}
+		if cmdOpus.Process != nil {
+			_ = cmdOpus.Process.Kill()
+		}
+		_ = cmdIngest.Wait()
+		_ = cmdOpus.Wait()
+	}()
+
+	var videoConn, audioConn net.Conn
+	select {
+	case videoConn = <-videoAcceptCh:
+	case <-ctx.Done():
+		return false, nil
+	case <-time.After(20 * time.Second):
+		errMsg := strings.TrimSpace(ingestStderr.String())
+		if errMsg != "" {
+			return false, fmt.Errorf("timeout ao abrir video do Jellyfin: %s", errMsg)
+		}
+		return false, fmt.Errorf("timeout ao abrir video do Jellyfin")
+	}
+	if videoConn == nil {
+		return false, fmt.Errorf("conexao de video fechada antes de iniciar")
+	}
+	defer videoConn.Close()
+
+	select {
+	case audioConn = <-audioAcceptCh:
+	case <-time.After(1 * time.Second):
+		// Some files might not have an audio stream
+		audioConn = nil
+	}
+	if audioConn != nil {
+		defer audioConn.Close()
+	}
+
+	var firstFrameOnce sync.Once
+	markFirstFrame := func() {
+		firstFrameOnce.Do(func() {
+			if onFirstFrame != nil {
+				onFirstFrame()
+			}
+		})
+	}
+
+	var wg sync.WaitGroup
+
+	// 1. Audio PCM gain pump + Ogg Opus WebRTC sender
+	if audioConn != nil {
+		wg.Add(1)
+		go func(ac net.Conn) {
+			defer wg.Done()
+			defer opusStdin.Close()
+			buf := make([]byte, 3840) // 20ms stereo 48kHz s16le
+			carry := 0
+			for {
+				n, rErr := ac.Read(buf[carry:])
+				total := carry + n
+				even := total &^ 1
+				if even > 0 {
+					vol := ss.volumePercent.Load()
+					if vol != 100 {
+						gain := float64(vol) / 100.0
+						for i := 0; i < even; i += 2 {
+							sample := int16(binary.LittleEndian.Uint16(buf[i : i+2]))
+							scaled := math.Round(float64(sample) * gain)
+							if scaled > 32767 {
+								scaled = 32767
+							} else if scaled < -32768 {
+								scaled = -32768
+							}
+							binary.LittleEndian.PutUint16(buf[i:i+2], uint16(int16(scaled)))
+						}
+					}
+					if _, wErr := opusStdin.Write(buf[:even]); wErr != nil {
+						return
+					}
+				}
+				if even < total {
+					buf[0] = buf[total-1]
+					carry = 1
+				} else {
+					carry = 0
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}(audioConn)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ogg, _, oggErr := oggreader.NewWith(opusStdout)
+			if oggErr != nil {
+				return
+			}
+			var lastGranule uint64
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				pageData, pageHeader, readErr := ogg.ParseNextPage()
+				if readErr != nil {
+					return
+				}
+				if len(pageData) == 0 || bytes.HasPrefix(pageData, []byte("OpusHead")) || bytes.HasPrefix(pageData, []byte("OpusTags")) {
+					continue
+				}
+				sampleDur := 20 * time.Millisecond
+				if pageHeader != nil && pageHeader.GranulePosition > lastGranule && lastGranule > 0 {
+					delta := pageHeader.GranulePosition - lastGranule
+					calc := time.Duration(delta) * time.Second / 48000
+					if calc >= 10*time.Millisecond && calc <= 120*time.Millisecond {
+						sampleDur = calc
+					}
+				}
+				if pageHeader != nil && pageHeader.GranulePosition > 0 {
+					lastGranule = pageHeader.GranulePosition
+				}
+				if wErr := audioTrack.WriteSample(media.Sample{
+					Data:     pageData,
+					Duration: sampleDur,
+				}); wErr != nil {
+					return
+				}
+			}
+		}()
+	} else {
+		_ = opusStdin.Close()
+	}
+
+	// 2. H.264 Annex-B Access Unit WebRTC sender + progress tracking
+	var frameCount int64
+	lastReportedSec := startSec
+	videoErr := splitH264AccessUnits(videoConn, func(au []byte) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if wErr := videoTrack.WriteSample(media.Sample{
+			Data:     au,
+			Duration: frameDur,
+		}); wErr != nil {
+			return wErr
+		}
+		markFirstFrame()
+		frameCount++
+		curSec := startSec + int(frameCount/int64(fps))
+		if curSec != lastReportedSec {
+			lastReportedSec = curSec
+			if onProgressSec != nil {
+				onProgressSec(curSec)
+			}
+		}
+		return nil
+	})
+
+	_ = audioConn
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if videoErr != nil && videoErr != io.EOF {
+		errTxt := strings.TrimSpace(ingestStderr.String())
+		if errTxt != "" {
+			return false, fmt.Errorf("erro no stream de video (%v): %s", videoErr, errTxt)
+		}
+		return false, videoErr
+	}
+	if frameCount == 0 {
+		errTxt := strings.TrimSpace(ingestStderr.String())
+		if errTxt != "" {
+			return false, fmt.Errorf("stream sem quadros de video: %s", errTxt)
+		}
+		return false, fmt.Errorf("stream encerrado sem quadros de video")
+	}
+
+	return true, nil
+}
+

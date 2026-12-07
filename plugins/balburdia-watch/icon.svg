@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="watchGrad" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#5865f2"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#181920"/>
+  <rect x="6" y="6" width="116" height="116" rx="22" stroke="url(#watchGrad)" stroke-opacity="0.45" stroke-width="3"/>
+  <rect x="26" y="34" width="76" height="52" rx="10" fill="url(#watchGrad)" fill-opacity="0.18" stroke="url(#watchGrad)" stroke-width="6"/>
+  <polygon points="56,48 56,72 78,60" fill="url(#watchGrad)"/>
+  <path d="M46 96H82" stroke="url(#watchGrad)" stroke-width="6" stroke-linecap="round"/>
+</svg>
+

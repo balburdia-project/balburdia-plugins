@@ -4,6 +4,7 @@
 *.so
 *.dylib
 plugins/*/youtube-music
+plugins/*/balburdia-watch
 dist/
 bin/
 

@@ -1,0 +1,159 @@
+package main
+
+import (
+	"bytes"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestValidateJellyfinBaseURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		rawURL   string
+		serverID string
+		wantErr  bool
+		wantURL  string
+	}{
+		{
+			name:     "official allows https domain",
+			rawURL:   "https://jellyfin.example.com/",
+			serverID: "official",
+			wantErr:  false,
+			wantURL:  "https://jellyfin.example.com",
+		},
+		{
+			name:     "official allows local http",
+			rawURL:   "http://127.0.0.1:8096/",
+			serverID: "official",
+			wantErr:  false,
+			wantURL:  "http://127.0.0.1:8096",
+		},
+		{
+			name:     "custom server rejects http",
+			rawURL:   "http://jellyfin.example.com",
+			serverID: "custom-server-1",
+			wantErr:  true,
+		},
+		{
+			name:     "custom server rejects loopback IP",
+			rawURL:   "https://127.0.0.1:8096",
+			serverID: "custom-server-1",
+			wantErr:  true,
+		},
+		{
+			name:     "custom server rejects private LAN IP",
+			rawURL:   "https://192.168.1.50:8096",
+			serverID: "custom-server-1",
+			wantErr:  true,
+		},
+		{
+			name:     "custom server rejects localhost",
+			rawURL:   "https://localhost:8096",
+			serverID: "custom-server-1",
+			wantErr:  true,
+		},
+		{
+			name:     "custom server allows public https domain",
+			rawURL:   "https://cinema.example.org/media/",
+			serverID: "custom-server-1",
+			wantErr:  false,
+			wantURL:  "https://cinema.example.org/media",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateJellyfinBaseURL(tc.rawURL, tc.serverID)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (url=%q)", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.wantURL {
+				t.Fatalf("got %q, want %q", got, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestBuildTranscodeStreamURL(t *testing.T) {
+	uStr := BuildTranscodeStreamURL(
+		"https://jellyfin.example.com/",
+		"item123",
+		"src456",
+		"1080p",
+		24,
+		1,
+		3,
+		90,
+		"bw_1",
+	)
+	if strings.Contains(strings.ToLower(uStr), "api_key") {
+		t.Fatalf("stream URL must not embed api_key: %s", uStr)
+	}
+	parsed, err := url.Parse(uStr)
+	if err != nil {
+		t.Fatalf("invalid generated URL: %v", err)
+	}
+	q := parsed.Query()
+	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "5000000" {
+		t.Fatalf("unexpected quality params: height=%s bitrate=%s", q.Get("MaxHeight"), q.Get("VideoBitrate"))
+	}
+	if q.Get("SubtitleMethod") != "Encode" || q.Get("SubtitleStreamIndex") != "3" {
+		t.Fatalf("expected burned-in subtitle index 3, got method=%s index=%s", q.Get("SubtitleMethod"), q.Get("SubtitleStreamIndex"))
+	}
+	if q.Get("StartTimeTicks") != "900000000" {
+		t.Fatalf("unexpected StartTimeTicks: %s", q.Get("StartTimeTicks"))
+	}
+
+	noSubStr := BuildTranscodeStreamURL("https://jellyfin.example.com", "item123", "src456", "720p", 24, 1, -1, 0, "bw_2")
+	parsedNoSub, _ := url.Parse(noSubStr)
+	if parsedNoSub.Query().Get("SubtitleMethod") != "" {
+		t.Fatalf("did not expect SubtitleMethod when subtitle index is -1")
+	}
+}
+
+func TestH264AnnexBAccessUnitSplitter(t *testing.T) {
+	// Frame 1: AUD(9) + SPS(7) + PPS(8) + IDR(5, first_mb_in_slice=0)
+	// Frame 2: Non-IDR P-frame(1, first_mb_in_slice=0)
+	var sampleStream bytes.Buffer
+	sampleStream.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x09, 0x10})             // AUD
+	sampleStream.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f}) // SPS
+	sampleStream.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80}) // PPS
+	sampleStream.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21}) // IDR
+	sampleStream.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x11}) // P-frame
+
+	var aus [][]byte
+	err := splitH264AccessUnits(&sampleStream, func(au []byte) error {
+		aus = append(aus, au)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("splitter returned error: %v", err)
+	}
+	if len(aus) != 2 {
+		t.Fatalf("expected 2 access units, got %d", len(aus))
+	}
+	if !bytes.Contains(aus[0], []byte{0x67, 0x42}) || !bytes.Contains(aus[0], []byte{0x65, 0x88}) {
+		t.Fatalf("expected first AU to contain SPS+PPS+IDR")
+	}
+	if !bytes.Contains(aus[1], []byte{0x41, 0x9a}) {
+		t.Fatalf("expected second AU to contain P-frame NAL")
+	}
+}
+
+func TestBuildJellyfinAuthHeader(t *testing.T) {
+	hdr := buildJellyfinAuthHeader("  sample-key-123  ")
+	if !strings.Contains(hdr, `MediaBrowser Token="sample-key-123"`) {
+		t.Fatalf("expected MediaBrowser Token in header, got: %s", hdr)
+	}
+	if !strings.Contains(hdr, `Client="Balburdia Watch"`) {
+		t.Fatalf("expected Client field in header, got: %s", hdr)
+	}
+}
+

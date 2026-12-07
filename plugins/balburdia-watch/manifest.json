@@ -1,0 +1,139 @@
+{
+  "id": "balburdia-watch",
+  "name": "Balburdia Watch",
+  "version": "0.1.2",
+  "description": "Plugin independente nao oficial para assistir filmes e series em grupo na sala de voz, conectado ao seu proprio servidor Jellyfin com selecao de qualidade, audio e legendas.",
+  "description_en": "Independent unofficial watch-party plugin for streaming movies and series to the voice room screen directly from your own Jellyfin server with quality, audio, and subtitle controls.",
+  "author": "Balburdia Project",
+  "binary_name": "balburdia-watch",
+  "category": "media",
+  "tags": ["watch", "cinema", "movies", "series", "jellyfin", "stream"],
+  "config_schema": [
+    {
+      "key": "text_channel_id",
+      "type": "channel_select",
+      "label": "Canal de texto do Balburdia Watch",
+      "label_en": "Watch Player Text Channel",
+      "description": "O card do cinema ficara fixado neste canal.",
+      "description_en": "The Watch Party card lives in this channel.",
+      "required": true,
+      "default": ""
+    },
+    {
+      "key": "jellyfin_url",
+      "type": "text",
+      "label": "URL do servidor Jellyfin",
+      "label_en": "Jellyfin Server URL",
+      "description": "Endereco HTTPS do seu servidor Jellyfin (ex: https://jellyfin.seudominio.com).",
+      "description_en": "HTTPS address of your self-hosted Jellyfin server (e.g. https://jellyfin.example.com).",
+      "required": true,
+      "default": ""
+    },
+    {
+      "key": "jellyfin_api_key",
+      "type": "text",
+      "secret": true,
+      "label": "API Key do Jellyfin",
+      "label_en": "Jellyfin API Key",
+      "description": "Chave de API gerada no painel do seu Jellyfin (armazenada com seguranca no servidor).",
+      "description_en": "API key generated in your Jellyfin dashboard (stored securely on the server).",
+      "required": true,
+      "default": ""
+    },
+    {
+      "key": "jellyfin_username",
+      "type": "text",
+      "label": "Usuario do Jellyfin (opcional)",
+      "label_en": "Jellyfin Username (Optional)",
+      "description": "Define qual usuario do Jellyfin sera usado para listar bibliotecas permitidas.",
+      "description_en": "Limits the catalog to libraries accessible by this Jellyfin user.",
+      "default": ""
+    },
+    {
+      "key": "default_quality",
+      "type": "select",
+      "label": "Qualidade padrao da transmissao",
+      "label_en": "Default Stream Quality",
+      "default": "720p",
+      "options": [
+        { "value": "480p", "label": "480p (1,5 Mbps - mais leve)", "label_en": "480p (1.5 Mbps - lightweight)" },
+        { "value": "720p", "label": "720p (3 Mbps - recomendado)", "label_en": "720p (3 Mbps - recommended)" },
+        { "value": "1080p", "label": "1080p (5 Mbps)", "label_en": "1080p (5 Mbps)" },
+        { "value": "1080p_high", "label": "1080p Alta (8 Mbps)", "label_en": "1080p High (8 Mbps)" }
+      ]
+    },
+    {
+      "key": "default_fps",
+      "type": "select",
+      "label": "Taxa de quadros padrao (FPS)",
+      "label_en": "Default Frame Rate (FPS)",
+      "default": "24",
+      "options": [
+        { "value": "24", "label": "24 fps (cinema - menor uso de CPU/banda)", "label_en": "24 fps (cinema - lower CPU/bandwidth)" },
+        { "value": "30", "label": "30 fps", "label_en": "30 fps" }
+      ]
+    },
+    {
+      "key": "preferred_audio_lang",
+      "type": "text",
+      "label": "Idioma preferido de audio",
+      "label_en": "Preferred Audio Language",
+      "description": "Codigo ISO de 3 letras (ex: por, eng, jpn).",
+      "description_en": "3-letter ISO language code (e.g. por, eng, jpn).",
+      "default": "por"
+    },
+    {
+      "key": "preferred_subtitle_lang",
+      "type": "text",
+      "label": "Idioma preferido de legenda",
+      "label_en": "Preferred Subtitle Language",
+      "description": "Codigo ISO (ex: por, eng) ou off para comecar sem legenda.",
+      "description_en": "ISO language code (e.g. por, eng) or off to disable by default.",
+      "default": "por"
+    },
+    {
+      "key": "default_volume",
+      "type": "number",
+      "label": "Volume padrao (%)",
+      "label_en": "Default Volume (%)",
+      "min": 10,
+      "max": 150,
+      "default": 80
+    },
+    {
+      "key": "idle_timeout_seconds",
+      "type": "number",
+      "label": "Sair por inatividade ou sala vazia (segundos)",
+      "label_en": "Idle / empty room timeout (seconds)",
+      "description": "Tempo para desconectar quando nao houver transmissao ou todos sairem da sala.",
+      "description_en": "Seconds before leaving when idle or everyone leaves the voice channel.",
+      "min": 5,
+      "max": 3600,
+      "default": 45
+    },
+    {
+      "key": "auto_delete_requests",
+      "type": "boolean",
+      "label": "Apagar mensagens de busca no canal",
+      "label_en": "Auto-delete search prompts",
+      "description": "Mantem o canal limpo apagando pedidos digitados apos processar.",
+      "description_en": "Keeps the watch channel clean after handling search messages.",
+      "default": true
+    },
+    {
+      "key": "bot_name",
+      "type": "text",
+      "label": "Nome de exibicao do Bot",
+      "label_en": "Bot Display Name",
+      "default": "Balburdia Watch"
+    },
+    {
+      "key": "bot_avatar_url",
+      "type": "text",
+      "label": "Avatar do Bot (URL opcional)",
+      "label_en": "Bot Avatar URL (Optional)",
+      "default": ""
+    }
+  ]
+}
+
