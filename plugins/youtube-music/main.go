@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -21,7 +22,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.2.7"
+const pluginVersion = "0.2.8"
 
 type PluginConfig struct {
 	TextChannelID      string `json:"text_channel_id"`
@@ -1514,9 +1515,10 @@ func main() {
 
 	requireToken := func(r *http.Request) bool {
 		if engine.pluginToken == "" {
-			return true
+			return false
 		}
-		return r.Header.Get("X-Balburdia-Plugin-Token") == engine.pluginToken
+		provided := r.Header.Get("X-Balburdia-Plugin-Token")
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(engine.pluginToken)) == 1
 	}
 
 	mux := http.NewServeMux()

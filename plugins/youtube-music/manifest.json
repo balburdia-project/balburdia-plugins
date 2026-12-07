@@ -1,7 +1,7 @@
 {
   "id": "youtube-music",
   "name": "Balburdia Music",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Reprodutor de musicas e playlists do YouTube em tempo real com card interativo no canal selecionado, busca por nome ou link e gerenciamento visual da fila.",
   "description_en": "Real-time YouTube music and playlist player with an interactive channel card, search by name or URL, and visual queue controls.",
   "author": "Balburdia Project",
