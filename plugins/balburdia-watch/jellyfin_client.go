@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -152,15 +154,38 @@ type JellyfinClient struct {
 	baseURL      string
 	apiKey       string
 	username     string
+	deviceID     string
 	cachedUserID string
 	cachedForKey string
 	httpClient   *http.Client
 }
 
+func newRandomHex(nBytes int) string {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+func newPlaySessionID() string {
+	return "bw_" + newRandomHex(16)
+}
+
 func NewJellyfinClient() *JellyfinClient {
 	return &JellyfinClient{
+		deviceID:   "balburdia-watch-" + newRandomHex(6),
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 	}
+}
+
+func (c *JellyfinClient) DeviceID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if strings.TrimSpace(c.deviceID) == "" {
+		c.deviceID = "balburdia-watch-" + newRandomHex(6)
+	}
+	return c.deviceID
 }
 
 func (c *JellyfinClient) Configure(baseURL, apiKey, username string) {
@@ -185,10 +210,15 @@ func (c *JellyfinClient) SnapshotAuth() (baseURL, apiKey, username string) {
 }
 
 // buildJellyfinAuthHeader formats the standard Jellyfin MediaBrowser Authorization header.
-func buildJellyfinAuthHeader(apiKey string) string {
+func buildJellyfinAuthHeader(apiKey, deviceID string) string {
+	cleanDev := strings.TrimSpace(deviceID)
+	if cleanDev == "" {
+		cleanDev = "balburdia-watch"
+	}
 	return fmt.Sprintf(
-		`MediaBrowser Token="%s", Client="Balburdia Watch", Device="Balburdia", DeviceId="balburdia-watch", Version="%s"`,
+		`MediaBrowser Token="%s", Client="Balburdia Watch", Device="Balburdia", DeviceId="%s", Version="%s"`,
 		strings.TrimSpace(apiKey),
+		cleanDev,
 		pluginVersion,
 	)
 }
@@ -203,7 +233,7 @@ func (c *JellyfinClient) doJSON(ctx context.Context, method, path string, out in
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", buildJellyfinAuthHeader(apiKey))
+	req.Header.Set("Authorization", buildJellyfinAuthHeader(apiKey, c.DeviceID()))
 	req.Header.Set("X-MediaBrowser-Token", apiKey)
 	req.Header.Set("X-Emby-Token", apiKey)
 	req.Header.Set("Accept", "application/json")
@@ -563,12 +593,23 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 	return meta, nil
 }
 
+// StopActiveEncoding terminates an active transcode job on Jellyfin for this device/session.
+func (c *JellyfinClient) StopActiveEncoding(ctx context.Context, playSessionID string) {
+	if strings.TrimSpace(playSessionID) == "" {
+		return
+	}
+	q := url.Values{}
+	q.Set("deviceId", c.DeviceID())
+	q.Set("playSessionId", strings.TrimSpace(playSessionID))
+	_ = c.doJSON(ctx, http.MethodDelete, "/Videos/ActiveEncodings?"+q.Encode(), nil)
+}
+
 // BuildTranscodeStreamURL builds a Jellyfin transcoding MKV stream URL without placing api_key
 // in query parameters (the X-Emby-Token header is passed privately to FFmpeg).
 func BuildTranscodeStreamURL(
 	baseURL, itemID, mediaSourceID, quality string,
 	fps, audioIdx, subIdx, startSec int,
-	playSessionID string,
+	playSessionID, deviceID string,
 ) string {
 	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	_, prof := resolveQualityProfile(quality)
@@ -583,6 +624,9 @@ func BuildTranscodeStreamURL(
 	q.Set("Static", "false")
 	if strings.TrimSpace(mediaSourceID) != "" {
 		q.Set("MediaSourceId", strings.TrimSpace(mediaSourceID))
+	}
+	if strings.TrimSpace(deviceID) != "" {
+		q.Set("DeviceId", strings.TrimSpace(deviceID))
 	}
 	q.Set("VideoCodec", "h264")
 	q.Set("AudioCodec", "aac")

@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.2"
+const pluginVersion = "0.1.3"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -730,8 +730,10 @@ func (e *WatchEngine) runTrackLoop(
 		return
 	}
 
-	log.Printf("[balburdia-watch] [stream] Transmitindo %q (%s) q=%s fps=%d audio=%d sub=%d inicio=%s sala=%q",
-		track.Title, track.DurationLabel, quality, fps, audioIdx, subIdx, formatWatchDuration(startSec), voiceName)
+	playSessionID := newPlaySessionID()
+	deviceID := e.jf.DeviceID()
+	log.Printf("[balburdia-watch] [stream] Transmitindo %q (%s) q=%s fps=%d audio=%d sub=%d inicio=%s sala=%q session=%s",
+		track.Title, track.DurationLabel, quality, fps, audioIdx, subIdx, formatWatchDuration(startSec), voiceName, playSessionID)
 
 	e.streamer.SetVolume(volumePercent)
 	if err := e.streamer.EnsureConnected(voiceID, voiceName); err != nil {
@@ -747,13 +749,18 @@ func (e *WatchEngine) runTrackLoop(
 		return
 	}
 
-	playSessionID := fmt.Sprintf("bw_%d", seq)
-	streamURL := BuildTranscodeStreamURL(baseURL, track.ItemID, track.MediaSourceID, quality, fps, audioIdx, subIdx, startSec, playSessionID)
+	streamURL := BuildTranscodeStreamURL(baseURL, track.ItemID, track.MediaSourceID, quality, fps, audioIdx, subIdx, startSec, playSessionID, deviceID)
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer stopCancel()
+		e.jf.StopActiveEncoding(stopCtx, playSessionID)
+	}()
 
 	finishedNormally, playErr := e.streamer.StreamAV(
 		ctx,
 		streamURL,
 		apiKey,
+		deviceID,
 		quality,
 		fps,
 		startSec,

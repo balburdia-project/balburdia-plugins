@@ -625,7 +625,7 @@ func splitH264AccessUnits(r io.Reader, onAU func([]byte) error) error {
 // H.264 video frames + real-time gain-adjusted Opus audio frames into WebRTC.
 func (ss *ScreenStreamer) StreamAV(
 	ctx context.Context,
-	streamURL, apiKey, quality string,
+	streamURL, apiKey, deviceID, quality string,
 	fps, startSec int,
 	onFirstFrame func(),
 	onProgressSec func(sec int),
@@ -689,7 +689,7 @@ func (ss *ScreenStreamer) StreamAV(
 	ingestArgs := []string{
 		"-hide_banner",
 		"-loglevel", "error",
-		"-headers", fmt.Sprintf("Authorization: %s\r\nX-Emby-Token: %s\r\n", buildJellyfinAuthHeader(apiKey), strings.TrimSpace(apiKey)),
+		"-headers", fmt.Sprintf("Authorization: %s\r\nX-Emby-Token: %s\r\nCache-Control: no-cache\r\n", buildJellyfinAuthHeader(apiKey, deviceID), strings.TrimSpace(apiKey)),
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
 		"-reconnect_delay_max", "5",

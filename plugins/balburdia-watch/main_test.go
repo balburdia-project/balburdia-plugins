@@ -92,6 +92,7 @@ func TestBuildTranscodeStreamURL(t *testing.T) {
 		3,
 		90,
 		"bw_1",
+		"balburdia-watch-dev1",
 	)
 	if strings.Contains(strings.ToLower(uStr), "api_key") {
 		t.Fatalf("stream URL must not embed api_key: %s", uStr)
@@ -101,6 +102,9 @@ func TestBuildTranscodeStreamURL(t *testing.T) {
 		t.Fatalf("invalid generated URL: %v", err)
 	}
 	q := parsed.Query()
+	if q.Get("DeviceId") != "balburdia-watch-dev1" || q.Get("PlaySessionId") != "bw_1" {
+		t.Fatalf("expected DeviceId and PlaySessionId in URL, got device=%q session=%q", q.Get("DeviceId"), q.Get("PlaySessionId"))
+	}
 	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "5000000" {
 		t.Fatalf("unexpected quality params: height=%s bitrate=%s", q.Get("MaxHeight"), q.Get("VideoBitrate"))
 	}
@@ -111,10 +115,15 @@ func TestBuildTranscodeStreamURL(t *testing.T) {
 		t.Fatalf("unexpected StartTimeTicks: %s", q.Get("StartTimeTicks"))
 	}
 
-	noSubStr := BuildTranscodeStreamURL("https://jellyfin.example.com", "item123", "src456", "720p", 24, 1, -1, 0, "bw_2")
+	noSubStr := BuildTranscodeStreamURL("https://jellyfin.example.com", "item123", "src456", "720p", 24, 1, -1, 0, "bw_2", "balburdia-watch-dev2")
 	parsedNoSub, _ := url.Parse(noSubStr)
 	if parsedNoSub.Query().Get("SubtitleMethod") != "" {
 		t.Fatalf("did not expect SubtitleMethod when subtitle index is -1")
+	}
+	s1 := newPlaySessionID()
+	s2 := newPlaySessionID()
+	if s1 == "" || s1 == s2 || !strings.HasPrefix(s1, "bw_") {
+		t.Fatalf("expected distinct random PlaySessionId values, got %q and %q", s1, s2)
 	}
 }
 
@@ -148,12 +157,12 @@ func TestH264AnnexBAccessUnitSplitter(t *testing.T) {
 }
 
 func TestBuildJellyfinAuthHeader(t *testing.T) {
-	hdr := buildJellyfinAuthHeader("  sample-key-123  ")
+	hdr := buildJellyfinAuthHeader("  sample-key-123  ", "balburdia-watch-abc")
 	if !strings.Contains(hdr, `MediaBrowser Token="sample-key-123"`) {
 		t.Fatalf("expected MediaBrowser Token in header, got: %s", hdr)
 	}
-	if !strings.Contains(hdr, `Client="Balburdia Watch"`) {
-		t.Fatalf("expected Client field in header, got: %s", hdr)
+	if !strings.Contains(hdr, `Client="Balburdia Watch"`) || !strings.Contains(hdr, `DeviceId="balburdia-watch-abc"`) {
+		t.Fatalf("expected Client and DeviceId fields in header, got: %s", hdr)
 	}
 }
 
