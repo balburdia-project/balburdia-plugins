@@ -169,3 +169,14 @@ func TestBuildJellyfinAuthHeader(t *testing.T) {
 	}
 }
 
+func TestIsH264IDR(t *testing.T) {
+	idrAU := []byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84}
+	if !isH264IDR(idrAU) {
+		t.Fatalf("expected isH264IDR to return true for SPS+IDR AU")
+	}
+	pFrameAU := []byte{0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22}
+	if isH264IDR(pFrameAU) {
+		t.Fatalf("expected isH264IDR to return false for non-IDR P-frame")
+	}
+}
+

@@ -32,22 +32,25 @@ type ScreenStreamer struct {
 	botToken  string
 	botUserID string
 
-	mu              sync.Mutex
-	wsMu            sync.Mutex
-	wsConn          *websocket.Conn
-	pubPC           *webrtc.PeerConnection
-	videoTrack      *webrtc.TrackLocalStaticSample
-	audioTrack      *webrtc.TrackLocalStaticSample
-	channelID       string
-	channelName     string
-	answerCh        chan string
-	pendingIce      []webrtc.ICECandidateInit
-	remoteDescReady bool
-	iceConnectedCh  chan struct{}
+	mu                 sync.Mutex
+	streamMu           sync.Mutex
+	wsMu               sync.Mutex
+	wsConn             *websocket.Conn
+	pubPC              *webrtc.PeerConnection
+	videoTrack         *webrtc.TrackLocalStaticSample
+	audioTrack         *webrtc.TrackLocalStaticSample
+	channelID          string
+	channelName        string
+	answerCh           chan string
+	pendingIce         []webrtc.ICECandidateInit
+	remoteDescReady    bool
+	iceConnectedCh     chan struct{}
 	iceClosedOnce      bool
 	botSeenInRoom      bool
 	closing            bool
 	screenTrackRemoved bool
+	lastIDR            []byte
+	pauseCancel        context.CancelFunc
 
 	volumePercent         atomic.Int32
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
@@ -463,7 +466,57 @@ func (ss *ScreenStreamer) readWSLoop(conn *websocket.Conn, pubPC *webrtc.PeerCon
 	}
 }
 
+// StopPauseLoop stops any active paused frozen-frame refresher.
+func (ss *ScreenStreamer) StopPauseLoop() {
+	ss.mu.Lock()
+	cancel := ss.pauseCancel
+	ss.pauseCancel = nil
+	ss.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// StartPauseLoop repeats the last IDR keyframe at 1 FPS while paused so viewers keep seeing a frozen frame.
+func (ss *ScreenStreamer) StartPauseLoop() {
+	ss.StopPauseLoop()
+	ss.mu.Lock()
+	if len(ss.lastIDR) == 0 || ss.videoTrack == nil || ss.closing {
+		ss.mu.Unlock()
+		return
+	}
+	idr := make([]byte, len(ss.lastIDR))
+	copy(idr, ss.lastIDR)
+	vt := ss.videoTrack
+	pCtx, pCancel := context.WithCancel(context.Background())
+	ss.pauseCancel = pCancel
+	ss.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		// Emit one immediate keyframe when entering pause so the frozen scene stays crisp.
+		ss.streamMu.Lock()
+		_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+		ss.streamMu.Unlock()
+		for {
+			select {
+			case <-pCtx.Done():
+				return
+			case <-ticker.C:
+				ss.streamMu.Lock()
+				err := vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+				ss.streamMu.Unlock()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+}
+
 func (ss *ScreenStreamer) Disconnect() {
+	ss.StopPauseLoop()
 	ss.mu.Lock()
 	ss.closing = true
 	chanID := ss.channelID
@@ -477,6 +530,7 @@ func (ss *ScreenStreamer) Disconnect() {
 	ss.remoteDescReady = false
 	ss.pendingIce = nil
 	ss.botSeenInRoom = false
+	ss.lastIDR = nil
 	ss.mu.Unlock()
 
 	if chanID != "" {
@@ -533,6 +587,37 @@ func findAnnexBStartCode(data []byte, from int) (idx int, prefixLen int) {
 		}
 	}
 	return -1, 0
+}
+
+// isH264IDR returns true if the Annex-B access unit contains an H.264 IDR keyframe NAL (type 5).
+func isH264IDR(au []byte) bool {
+	pos := 0
+	for {
+		idx, pLen := findAnnexBStartCode(au, pos)
+		if idx < 0 || idx+pLen >= len(au) {
+			break
+		}
+		if (au[idx+pLen] & 0x1F) == 5 {
+			return true
+		}
+		pos = idx + pLen
+	}
+	return false
+}
+
+func sleepUntilCtx(ctx context.Context, target time.Time) bool {
+	d := time.Until(target)
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // splitH264AccessUnits reads an Annex-B byte stream and calls onAU for each complete picture Access Unit.
@@ -630,6 +715,17 @@ func (ss *ScreenStreamer) StreamAV(
 	onFirstFrame func(),
 	onProgressSec func(sec int),
 ) (finishedNormally bool, err error) {
+	ss.StopPauseLoop()
+	ss.streamMu.Lock()
+	defer ss.streamMu.Unlock()
+
+	if ctx.Err() != nil {
+		return false, nil
+	}
+
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
 	ss.mu.Lock()
 	videoTrack := ss.videoTrack
 	audioTrack := ss.audioTrack
@@ -704,7 +800,6 @@ func (ss *ScreenStreamer) StreamAV(
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
 		"-reconnect_delay_max", "5",
-		"-re",
 		"-i", streamURL,
 		"-map", "0:v:0",
 		"-vf", fmt.Sprintf("scale=-2:'min(%d,ih)'", prof.MaxHeight),
@@ -729,7 +824,7 @@ func (ss *ScreenStreamer) StreamAV(
 		"-f", "h264",
 		videoTCPURL,
 		"-map", "0:a:0?",
-		"-af", "aresample=async=1:min_hard_comp=0.100000:first_pts=0",
+		"-af", "aresample=async=1000",
 		"-ac", "2",
 		"-ar", "48000",
 		"-f", "s16le",
@@ -787,7 +882,7 @@ func (ss *ScreenStreamer) StreamAV(
 	doneWatch := make(chan struct{})
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-streamCtx.Done():
 			if cmdIngest.Process != nil {
 				_ = cmdIngest.Process.Kill()
 			}
@@ -799,6 +894,7 @@ func (ss *ScreenStreamer) StreamAV(
 	}()
 
 	defer func() {
+		streamCancel()
 		close(doneWatch)
 		if cmdIngest.Process != nil {
 			_ = cmdIngest.Process.Kill()
@@ -830,7 +926,7 @@ func (ss *ScreenStreamer) StreamAV(
 				audioConn = conn
 			}
 			aCh = nil
-		case <-ctx.Done():
+		case <-streamCtx.Done():
 			if audioConn != nil {
 				_ = audioConn.Close()
 			}
@@ -863,7 +959,7 @@ func (ss *ScreenStreamer) StreamAV(
 			if ok {
 				audioConn = conn
 			}
-		case <-ctx.Done():
+		case <-streamCtx.Done():
 			return false, nil
 		case <-time.After(1500 * time.Millisecond):
 			// Some files might not have an audio stream
@@ -882,9 +978,24 @@ func (ss *ScreenStreamer) StreamAV(
 		})
 	}
 
+	videoReadyCh := make(chan struct{})
+	var videoReadyOnce sync.Once
+	audioReadyCh := make(chan struct{})
+	var audioReadyOnce sync.Once
+	clockReadyCh := make(chan struct{})
+	var clockOnce sync.Once
+	var baseClock time.Time
+	setBaseClock := func() time.Time {
+		clockOnce.Do(func() {
+			baseClock = time.Now()
+			close(clockReadyCh)
+		})
+		return baseClock
+	}
+
 	var wg sync.WaitGroup
 
-	// 1. Audio PCM gain pump + Ogg Opus WebRTC sender
+	// 1. Audio PCM gain pump + Ogg Opus 1.0x wall-clock WebRTC sender
 	if audioConn != nil {
 		wg.Add(1)
 		go func(ac net.Conn) {
@@ -930,13 +1041,16 @@ func (ss *ScreenStreamer) StreamAV(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer audioReadyOnce.Do(func() { close(audioReadyCh) })
 			ogg, _, oggErr := oggreader.NewWith(opusStdout)
 			if oggErr != nil {
 				return
 			}
 			var lastGranule uint64
+			var nextAudioAt time.Time
+			audioClockStarted := false
 			for {
-				if ctx.Err() != nil {
+				if streamCtx.Err() != nil {
 					return
 				}
 				pageData, pageHeader, readErr := ogg.ParseNextPage()
@@ -957,36 +1071,86 @@ func (ss *ScreenStreamer) StreamAV(
 				if pageHeader != nil && pageHeader.GranulePosition > 0 {
 					lastGranule = pageHeader.GranulePosition
 				}
+
+				if !audioClockStarted {
+					audioReadyOnce.Do(func() { close(audioReadyCh) })
+					select {
+					case <-clockReadyCh:
+						nextAudioAt = baseClock
+					case <-time.After(2 * time.Second):
+						nextAudioAt = setBaseClock()
+					case <-streamCtx.Done():
+						return
+					}
+					audioClockStarted = true
+				} else {
+					if now := time.Now(); now.Sub(nextAudioAt) > 4*sampleDur {
+						nextAudioAt = now
+					}
+					if !sleepUntilCtx(streamCtx, nextAudioAt) {
+						return
+					}
+				}
+
 				if wErr := audioTrack.WriteSample(media.Sample{
 					Data:     pageData,
 					Duration: sampleDur,
 				}); wErr != nil {
 					return
 				}
+				nextAudioAt = nextAudioAt.Add(sampleDur)
 			}
 		}()
 	} else {
+		audioReadyOnce.Do(func() { close(audioReadyCh) })
 		_ = opusStdin.Close()
 	}
 
-	// 2. H.264 Annex-B Access Unit WebRTC sender + progress tracking
+	// 2. H.264 Annex-B Access Unit 1.0x wall-clock WebRTC sender + IDR capture + progress tracking
 	var frameCount int64
 	lastReportedSec := startSec
-	var lastVideoWrite time.Time
+	var nextVideoAt time.Time
+	videoClockStarted := false
 	videoErr := splitH264AccessUnits(videoConn, func(au []byte) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if streamCtx.Err() != nil {
+			return streamCtx.Err()
 		}
-		if !lastVideoWrite.IsZero() && time.Since(lastVideoWrite) < frameDur/3 {
-			time.Sleep(frameDur / 2)
+		if isH264IDR(au) {
+			idrCopy := make([]byte, len(au))
+			copy(idrCopy, au)
+			ss.mu.Lock()
+			ss.lastIDR = idrCopy
+			ss.mu.Unlock()
 		}
-		lastVideoWrite = time.Now()
+
+		if !videoClockStarted {
+			videoReadyOnce.Do(func() { close(videoReadyCh) })
+			if audioConn != nil {
+				select {
+				case <-audioReadyCh:
+				case <-time.After(600 * time.Millisecond):
+				case <-streamCtx.Done():
+					return streamCtx.Err()
+				}
+			}
+			nextVideoAt = setBaseClock()
+			videoClockStarted = true
+		} else {
+			if now := time.Now(); now.Sub(nextVideoAt) > 3*frameDur {
+				nextVideoAt = now
+			}
+			if !sleepUntilCtx(streamCtx, nextVideoAt) {
+				return streamCtx.Err()
+			}
+		}
+
 		if wErr := videoTrack.WriteSample(media.Sample{
 			Data:     au,
 			Duration: frameDur,
 		}); wErr != nil {
 			return wErr
 		}
+		nextVideoAt = nextVideoAt.Add(frameDur)
 		markFirstFrame()
 		frameCount++
 		curSec := startSec + int(frameCount/int64(fps))
@@ -999,6 +1163,7 @@ func (ss *ScreenStreamer) StreamAV(
 		return nil
 	})
 
+	streamCancel()
 	_ = audioConn
 	wg.Wait()
 

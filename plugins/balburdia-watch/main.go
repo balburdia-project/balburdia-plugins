@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.4"
+const pluginVersion = "0.1.5"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -1268,6 +1268,7 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 			e.elapsedSec = savedSec
 			e.statusNote = "Transmissao pausada por " + reqBy
 			e.mu.Unlock()
+			e.streamer.StartPauseLoop()
 			_ = e.syncPlayerMessage()
 			return map[string]interface{}{"ok": true}
 		}

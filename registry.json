@@ -110,7 +110,7 @@
     {
       "id": "balburdia-watch",
       "name": "Balburdia Watch",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "description": "Plugin independente nao oficial para assistir filmes e series em grupo na sala de voz, conectado ao seu proprio servidor Jellyfin com selecao de qualidade, audio e legendas.",
       "description_en": "Independent unofficial watch-party plugin for streaming movies and series to the voice room screen directly from your own Jellyfin server with quality, audio, and subtitle controls.",
       "author": "Balburdia Project",
@@ -122,15 +122,15 @@
       "binary_name": "balburdia-watch",
       "download_urls": {
         "linux_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.4/balburdia-watch-linux-amd64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.5/balburdia-watch-linux-amd64.tar.gz",
           "sha256": ""
         },
         "linux_arm64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.4/balburdia-watch-linux-arm64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.5/balburdia-watch-linux-arm64.tar.gz",
           "sha256": ""
         },
         "windows_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.4/balburdia-watch-windows-amd64.zip",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.5/balburdia-watch-windows-amd64.zip",
           "sha256": ""
         }
       },
