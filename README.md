@@ -1,25 +1,27 @@
+**English** | [Português (Brasil)](README.pt-BR.md)
+
 # Balburdia Plugins
 
-Repositorio oficial de plugins e catalogo do Marketplace para o Balburdia.
+Official plugin repository and Marketplace catalog for Balburdia.
 
-## Estrutura do Repositorio
+## Repository Structure
 
 ```text
 balburdia-plugins/
-├── registry.json                  # Catalogo lido pelo Marketplace do Balburdia
+├── registry.json                  # Catalog read by the Balburdia Marketplace
 ├── plugins/
 │   └── youtube-music/
-│       ├── manifest.json          # Metadados, versao e formulario de configuracao na UI
-│       ├── icon.svg               # Icone oficial exibido no Marketplace
+│       ├── manifest.json          # Metadata, version, and UI configuration form
+│       ├── icon.svg               # Official icon displayed in the Marketplace
 │       ├── go.mod
-│       └── main.go                # Binario isolado do plugin
+│       └── main.go                # Isolated plugin binary
 └── .github/
     └── workflows/
-        └── release-plugins.yml    # Build automatico e publicacao nos Releases
+        └── release-plugins.yml    # Automated build and publishing to Releases
 ```
 
-## Como os Plugins Funcionam
+## How Plugins Work
 
-- Cada plugin roda como um processo isolado dentro de `/app/data/plugins/<id>/` no servidor Balburdia.
-- O administrador instala, atualiza, ativa, desativa e configura tudo diretamente pela aba **Plugins** nas configuracoes do servidor (sem editar arquivos `.env`).
-- Se um plugin falhar ou for reiniciado, o chat e o sistema de voz do Balburdia continuam funcionando normalmente.
+- Each plugin runs as an isolated process inside `/app/data/plugins/<id>/` on the Balburdia server.
+- Administrators install, update, enable, disable, and configure everything directly from the **Plugins** tab in server settings (without editing `.env` files).
+- If a plugin fails or restarts, Balburdia chat and voice continue working normally.
