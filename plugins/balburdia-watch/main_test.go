@@ -114,6 +114,9 @@ func TestBuildTranscodeStreamURL(t *testing.T) {
 	if q.Get("CopyTimestamps") != "false" {
 		t.Fatalf("expected CopyTimestamps=false, got %q", q.Get("CopyTimestamps"))
 	}
+	if q.Get("AudioCodec") != "opus" || q.Get("AudioSampleRate") != "48000" || q.Get("AudioBitrate") != "192000" {
+		t.Fatalf("expected opus 48kHz 192k audio params, got codec=%q rate=%q bitrate=%q", q.Get("AudioCodec"), q.Get("AudioSampleRate"), q.Get("AudioBitrate"))
+	}
 	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "4000000" {
 		t.Fatalf("unexpected quality params: height=%s bitrate=%s", q.Get("MaxHeight"), q.Get("VideoBitrate"))
 	}
@@ -340,11 +343,14 @@ func TestBuildIngestFFmpegArgs(t *testing.T) {
 	if !strings.Contains(preInput, "-probesize 2097152") || !strings.Contains(preInput, "-analyzeduration 4000000") {
 		t.Fatalf("expected bumped -probesize 2097152 and -analyzeduration 4000000 before -i: %s", preInput)
 	}
-	if !strings.Contains(joined, "-vf setpts=PTS-STARTPTS,scale=-2:'min(1080,ih)'") {
-		t.Fatalf("expected setpts=PTS-STARTPTS video filter, got: %s", joined)
+	if strings.Contains(joined, "setpts=PTS-STARTPTS") || strings.Contains(joined, "asetpts=PTS-STARTPTS") {
+		t.Fatalf("ingest args must not apply independent setpts/asetpts offsets: %s", joined)
 	}
-	if !strings.Contains(joined, "-af asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0") {
-		t.Fatalf("expected asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0 audio filter, got: %s", joined)
+	if !strings.Contains(joined, "-vf scale=-2:'min(1080,ih)'") {
+		t.Fatalf("expected scale video filter without independent setpts, got: %s", joined)
+	}
+	if !strings.Contains(joined, "-af aresample=async=1000:first_pts=0") {
+		t.Fatalf("expected aresample=async=1000:first_pts=0 audio filter, got: %s", joined)
 	}
 }
 
@@ -367,5 +373,64 @@ func TestPauseEpochInvalidatesStalePauseLoop(t *testing.T) {
 		t.Fatalf("expected stale pause epoch not to start pause loop")
 	}
 }
+
+func TestAVSyncClockNoSingleStreamDrift(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	clk := newAVSyncClock(true)
+	clk.StartAt(t0)
+
+	// Video stays on time at t0+1s (1s of media), while audio stutters by 800ms (still at 200ms media).
+	vTarget := clk.TargetAt(t0.Add(1000*time.Millisecond), 1000*time.Millisecond, true)
+	aTarget := clk.TargetAt(t0.Add(1000*time.Millisecond), 200*time.Millisecond, false)
+	if !vTarget.Equal(t0.Add(1000*time.Millisecond)) || !aTarget.Equal(t0.Add(200*time.Millisecond)) {
+		t.Fatalf("single-stream stutter must not shift shared base clock: v=%v a=%v base=%v", vTarget.Sub(t0), aTarget.Sub(t0), clk.base.Sub(t0))
+	}
+
+	// Audio catches up to 1.2s at t0+1.2s, still zero shift to base.
+	_ = clk.TargetAt(t0.Add(1200*time.Millisecond), 1200*time.Millisecond, false)
+
+	// Both video and audio stall simultaneously (wall clock jumps to t0+2500ms while video=1s, audio=1.2s).
+	// Shared base must shift forward by min(1500ms, 1300ms) = 1300ms without introducing relative A/V drift.
+	vStallTarget := clk.TargetAt(t0.Add(2500*time.Millisecond), 1000*time.Millisecond, true)
+	aStallTarget := clk.TargetAt(t0.Add(2500*time.Millisecond), 1200*time.Millisecond, false)
+	wantShift := 1300 * time.Millisecond
+	if got := clk.base.Sub(t0); got != wantShift {
+		t.Fatalf("expected shared base shift %v on mutual stall, got %v", wantShift, got)
+	}
+	if aStallTarget.Sub(vStallTarget) != 200*time.Millisecond {
+		t.Fatalf("expected preserved relative A/V delta of 200ms, got %v", aStallTarget.Sub(vStallTarget))
+	}
+}
+
+func TestJumpQueueLockedRemovesSkippedItems(t *testing.T) {
+	ep1 := WatchQueueTrack{ItemID: "ep1", Title: "Ep 1"}
+	ep2 := WatchQueueTrack{ItemID: "ep2", Title: "Ep 2"}
+	ep3 := WatchQueueTrack{ItemID: "ep3", Title: "Ep 3"}
+	ep4 := WatchQueueTrack{ItemID: "ep4", Title: "Ep 4"}
+
+	eng := &WatchEngine{
+		current:   &ep1,
+		queue:     []WatchQueueTrack{ep2, ep3, ep4},
+		queuePage: 2,
+	}
+
+	eng.mu.Lock()
+	chosen, ok := eng.jumpQueueLocked(1) // Jump directly to Ep 3
+	eng.mu.Unlock()
+
+	if !ok || chosen.ItemID != "ep3" {
+		t.Fatalf("expected to select ep3, got ok=%v item=%q", ok, chosen.ItemID)
+	}
+	if len(eng.queue) != 1 || eng.queue[0].ItemID != "ep4" {
+		t.Fatalf("expected skipped ep2 removed and only ep4 left in queue, got %+v", eng.queue)
+	}
+	if len(eng.history) != 2 || eng.history[0].ItemID != "ep1" || eng.history[1].ItemID != "ep2" {
+		t.Fatalf("expected [ep1, ep2] moved to history, got %+v", eng.history)
+	}
+	if eng.queuePage != 1 {
+		t.Fatalf("expected queuePage reset to 1, got %d", eng.queuePage)
+	}
+}
+
 
 

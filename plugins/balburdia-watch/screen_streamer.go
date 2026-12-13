@@ -431,6 +431,8 @@ func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
 	}
 
 	ss.SendScreenShareState(channelID, true)
+	// Allow SFU subscriber renegotiation to settle before pushing frame 0.
+	time.Sleep(250 * time.Millisecond)
 	return nil
 }
 
@@ -937,6 +939,70 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+type avSyncClock struct {
+	mu             sync.Mutex
+	hasAudio       bool
+	started        bool
+	base           time.Time
+	lastVideoMedia time.Duration
+	lastAudioMedia time.Duration
+}
+
+func newAVSyncClock(hasAudio bool) *avSyncClock {
+	return &avSyncClock{hasAudio: hasAudio}
+}
+
+func (c *avSyncClock) StartAt(now time.Time) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started {
+		c.base = now
+		c.started = true
+	}
+	return c.base
+}
+
+func (c *avSyncClock) DisableAudio() {
+	c.mu.Lock()
+	c.hasAudio = false
+	c.mu.Unlock()
+}
+
+// TargetAt computes the wall-clock deadline for a frame/sample while advancing the shared
+// base clock only when all active streams lag together (preventing relative A/V drift).
+func (c *avSyncClock) TargetAt(now time.Time, mediaPos time.Duration, isVideo bool) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started {
+		c.base = now
+		c.started = true
+	}
+	if isVideo {
+		if mediaPos > c.lastVideoMedia {
+			c.lastVideoMedia = mediaPos
+		}
+	} else {
+		if mediaPos > c.lastAudioMedia {
+			c.lastAudioMedia = mediaPos
+		}
+	}
+
+	const maxSharedStall = 500 * time.Millisecond
+	videoLag := now.Sub(c.base.Add(c.lastVideoMedia))
+	if !c.hasAudio {
+		if videoLag > maxSharedStall {
+			c.base = c.base.Add(videoLag)
+		}
+		return c.base.Add(mediaPos)
+	}
+	audioLag := now.Sub(c.base.Add(c.lastAudioMedia))
+	if videoLag > maxSharedStall && audioLag > maxSharedStall {
+		shift := min(videoLag, audioLag)
+		c.base = c.base.Add(shift)
+	}
+	return c.base.Add(mediaPos)
+}
+
 func buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int) []string {
 	if fps != 30 {
 		fps = 24
@@ -944,8 +1010,8 @@ func buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL string, maxH
 	gop := fps
 	bitrateStr := strconv.Itoa(videoBitrate)
 	bufSizeStr := strconv.Itoa(videoBitrate)
-	vf := fmt.Sprintf("setpts=PTS-STARTPTS,scale=-2:'min(%d,ih)'", maxHeight)
-	af := "asetpts=PTS-STARTPTS,aresample=async=1000:first_pts=0"
+	vf := fmt.Sprintf("scale=-2:'min(%d,ih)'", maxHeight)
+	af := "aresample=async=1000:first_pts=0"
 
 	return []string{
 		"-hide_banner",
@@ -1312,10 +1378,11 @@ func (ss *ScreenStreamer) StreamAV(
 	var audioReadyOnce sync.Once
 	clockReadyCh := make(chan struct{})
 	var clockOnce sync.Once
+	syncClock := newAVSyncClock(audioConn != nil)
 	var baseClock time.Time
 	setBaseClock := func() time.Time {
 		clockOnce.Do(func() {
-			baseClock = time.Now()
+			baseClock = syncClock.StartAt(time.Now())
 			close(clockReadyCh)
 		})
 		return baseClock
@@ -1370,12 +1437,13 @@ func (ss *ScreenStreamer) StreamAV(
 		go func() {
 			defer wg.Done()
 			defer audioReadyOnce.Do(func() { close(audioReadyCh) })
+			defer syncClock.DisableAudio()
 			ogg, _, oggErr := oggreader.NewWith(opusStdout)
 			if oggErr != nil {
 				return
 			}
 			var lastGranule uint64
-			var nextAudioAt time.Time
+			var audioMediaPos time.Duration
 			audioClockStarted := false
 			for {
 				if streamCtx.Err() != nil {
@@ -1404,9 +1472,8 @@ func (ss *ScreenStreamer) StreamAV(
 					audioReadyOnce.Do(func() { close(audioReadyCh) })
 					select {
 					case <-clockReadyCh:
-						nextAudioAt = baseClock
 					case <-time.After(4 * time.Second):
-						nextAudioAt = setBaseClock()
+						setBaseClock()
 						log.Printf("[balburdia-watch] [stream] Aviso: audio iniciou antes do primeiro quadro de video (aguardando video)")
 						wg.Add(1)
 						go func() {
@@ -1429,12 +1496,11 @@ func (ss *ScreenStreamer) StreamAV(
 						return
 					}
 					stopSeekSilence()
+					_ = syncClock.TargetAt(time.Now(), 0, false)
 					audioClockStarted = true
 				} else {
-					if now := time.Now(); now.Sub(nextAudioAt) > 4*sampleDur {
-						nextAudioAt = now
-					}
-					if !sleepUntilCtx(streamCtx, nextAudioAt) {
+					target := syncClock.TargetAt(time.Now(), audioMediaPos, false)
+					if !sleepUntilCtx(streamCtx, target) {
 						return
 					}
 				}
@@ -1445,11 +1511,12 @@ func (ss *ScreenStreamer) StreamAV(
 				}); wErr != nil {
 					return
 				}
-				nextAudioAt = nextAudioAt.Add(sampleDur)
+				audioMediaPos += sampleDur
 			}
 		}()
 	} else {
 		stopSeekSilence()
+		syncClock.DisableAudio()
 		audioReadyOnce.Do(func() { close(audioReadyCh) })
 		_ = opusStdin.Close()
 	}
@@ -1457,7 +1524,6 @@ func (ss *ScreenStreamer) StreamAV(
 	// 2. H.264 Annex-B Access Unit 1.0x wall-clock WebRTC sender + IDR capture + progress tracking
 	var frameCount int64
 	lastReportedSec := startSec
-	var nextVideoAt time.Time
 	videoClockStarted := false
 	videoErr := splitH264AccessUnits(videoConn, func(au []byte) error {
 		if streamCtx.Err() != nil {
@@ -1471,24 +1537,24 @@ func (ss *ScreenStreamer) StreamAV(
 			ss.mu.Unlock()
 		}
 
+		videoMediaPos := time.Duration(frameCount) * frameDur
 		if !videoClockStarted {
 			videoReadyOnce.Do(func() { close(videoReadyCh) })
 			if audioConn != nil {
 				select {
 				case <-audioReadyCh:
-				case <-time.After(600 * time.Millisecond):
+				case <-time.After(2500 * time.Millisecond):
 				case <-streamCtx.Done():
 					return streamCtx.Err()
 				}
 			}
-			nextVideoAt = setBaseClock()
+			setBaseClock()
+			_ = syncClock.TargetAt(time.Now(), 0, true)
 			videoClockStarted = true
 			stopSeekVideoKeepalive()
 		} else {
-			if now := time.Now(); now.Sub(nextVideoAt) > 3*frameDur {
-				nextVideoAt = now
-			}
-			if !sleepUntilCtx(streamCtx, nextVideoAt) {
+			target := syncClock.TargetAt(time.Now(), videoMediaPos, true)
+			if !sleepUntilCtx(streamCtx, target) {
 				return streamCtx.Err()
 			}
 		}
@@ -1499,7 +1565,6 @@ func (ss *ScreenStreamer) StreamAV(
 		}); wErr != nil {
 			return wErr
 		}
-		nextVideoAt = nextVideoAt.Add(frameDur)
 		markFirstFrame()
 		frameCount++
 		curSec := startSec + int(frameCount/int64(fps))

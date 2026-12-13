@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.8"
+const pluginVersion = "0.1.9"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -956,6 +956,25 @@ func (e *WatchEngine) snapshotCurrentElapsedLocked() int {
 	return elapsed
 }
 
+func (e *WatchEngine) jumpQueueLocked(idx int) (WatchQueueTrack, bool) {
+	if idx < 0 || idx >= len(e.queue) {
+		return WatchQueueTrack{}, false
+	}
+	if e.current != nil {
+		e.history = append(e.history, *e.current)
+	}
+	if idx > 0 {
+		e.history = append(e.history, e.queue[:idx]...)
+	}
+	if len(e.history) > 30 {
+		e.history = append([]WatchQueueTrack(nil), e.history[len(e.history)-30:]...)
+	}
+	chosen := e.queue[idx]
+	e.queue = append([]WatchQueueTrack(nil), e.queue[idx+1:]...)
+	e.queuePage = 1
+	return chosen, true
+}
+
 func (e *WatchEngine) handleChatEvent(ev ChatEventPayload) {
 	e.mu.Lock()
 	targetChan := e.cfg.TextChannelID
@@ -1573,16 +1592,16 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 	case "queue_play":
 		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
 		e.mu.Lock()
-		if err != nil || idx < 0 || idx >= len(e.queue) {
+		if err != nil {
 			e.mu.Unlock()
 			return map[string]interface{}{"ok": false, "error": "indice invalido"}
 		}
 		e.stopPlaybackLocked()
-		if e.current != nil {
-			e.history = append(e.history, *e.current)
+		chosen, ok := e.jumpQueueLocked(idx)
+		if !ok {
+			e.mu.Unlock()
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
 		}
-		chosen := e.queue[idx]
-		e.queue = append(e.queue[:idx], e.queue[idx+1:]...)
 		e.mu.Unlock()
 		if len(chosen.AudioStreams) == 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)

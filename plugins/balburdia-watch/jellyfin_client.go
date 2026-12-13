@@ -827,7 +827,9 @@ func BuildTranscodeStreamURL(
 		q.Set("DeviceId", strings.TrimSpace(deviceID))
 	}
 	q.Set("VideoCodec", "h264")
-	q.Set("AudioCodec", "aac")
+	q.Set("AudioCodec", "opus")
+	q.Set("AudioSampleRate", "48000")
+	q.Set("AudioBitrate", "192000")
 	q.Set("MaxHeight", strconv.Itoa(prof.MaxHeight))
 	q.Set("VideoBitrate", strconv.Itoa(prof.VideoBitrate))
 	q.Set("MaxFramerate", strconv.Itoa(fps))
