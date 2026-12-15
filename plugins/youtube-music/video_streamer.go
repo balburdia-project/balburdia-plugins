@@ -1148,3 +1148,4 @@ func (vp *VoicePlayer) playVideoWithResolvedURLsLocked(
 	}
 	return true, true, nil
 }
+
