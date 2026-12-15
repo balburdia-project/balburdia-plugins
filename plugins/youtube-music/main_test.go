@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestClassifyYouTubeTarget(t *testing.T) {
@@ -145,5 +148,120 @@ func TestBuildYTDLPRuntimeFlags(t *testing.T) {
 	}
 	if got := buildYTDLPRuntimeFlags(modernHelp, false, false); len(got) != 0 {
 		t.Fatalf("expected empty flags when no runtime installed, got %v", got)
+	}
+}
+
+func TestApplyConfigRawVideoOptions(t *testing.T) {
+	eng := &PlayerEngine{
+		dataDir: t.TempDir(),
+		cfg:     defaultConfig(),
+	}
+	if eng.cfg.EnableVideoStreaming {
+		t.Fatalf("expected enable_video_streaming default false")
+	}
+	if eng.cfg.VideoQuality != "720p" {
+		t.Fatalf("expected default video_quality 720p, got %q", eng.cfg.VideoQuality)
+	}
+
+	eng.applyConfigRaw([]byte(`{"enable_video_streaming":true,"video_quality":"1080p"}`))
+	if !eng.cfg.EnableVideoStreaming {
+		t.Fatalf("expected enable_video_streaming=true after config apply")
+	}
+	if eng.cfg.VideoQuality != "1080p" {
+		t.Fatalf("expected video_quality=1080p, got %q", eng.cfg.VideoQuality)
+	}
+
+	eng.applyConfigRaw([]byte(`{"enable_video_streaming":false,"video_quality":"unknown"}`))
+	if eng.cfg.EnableVideoStreaming {
+		t.Fatalf("expected enable_video_streaming=false after config apply")
+	}
+	if eng.cfg.VideoQuality != "720p" {
+		t.Fatalf("expected fallback video_quality=720p, got %q", eng.cfg.VideoQuality)
+	}
+}
+
+func TestToggleVideoInteractAndCardFields(t *testing.T) {
+	eng := &PlayerEngine{
+		dataDir:  t.TempDir(),
+		pluginID: "youtube-music",
+		cfg:      defaultConfig(),
+		loopMode: "off",
+		volume:   70,
+	}
+
+	// Disabled in server config -> must reject
+	res := eng.handleInteract(InteractRequest{
+		UserID:         "u1",
+		Username:       "thalison",
+		VoiceChannelID: "v1",
+		Action:         "toggle_video",
+	})
+	if ok, _ := res["ok"].(bool); ok {
+		t.Fatalf("expected toggle_video rejected when enable_video_streaming=false")
+	}
+
+	eng.applyConfigRaw([]byte(`{"enable_video_streaming":true,"video_quality":"720p"}`))
+	resOn := eng.handleInteract(InteractRequest{
+		UserID:         "u1",
+		Username:       "thalison",
+		VoiceChannelID: "v1",
+		Action:         "toggle_video",
+	})
+	if ok, _ := resOn["ok"].(bool); !ok {
+		t.Fatalf("expected toggle_video to succeed when enabled: %+v", resOn)
+	}
+
+	eng.mu.Lock()
+	rawCard := eng.buildCardJSONLocked()
+	eng.mu.Unlock()
+	var card BotCardPayload
+	if err := json.Unmarshal([]byte(rawCard), &card); err != nil {
+		t.Fatalf("unmarshal card JSON: %v", err)
+	}
+	if !card.VideoAllowed || !card.VideoEnabled || card.VideoQuality != "720p" {
+		t.Fatalf("unexpected video card fields: allowed=%v enabled=%v quality=%q", card.VideoAllowed, card.VideoEnabled, card.VideoQuality)
+	}
+
+	// Disabling config via settings turns off videoEnabled too
+	eng.applyConfigRaw([]byte(`{"enable_video_streaming":false}`))
+	eng.mu.Lock()
+	rawCardOff := eng.buildCardJSONLocked()
+	eng.mu.Unlock()
+	var cardOff BotCardPayload
+	if err := json.Unmarshal([]byte(rawCardOff), &cardOff); err != nil {
+		t.Fatalf("unmarshal card JSON: %v", err)
+	}
+	if cardOff.VideoAllowed || cardOff.VideoEnabled {
+		t.Fatalf("expected video_allowed=false and video_enabled=false after disabling config, got %+v", cardOff)
+	}
+}
+
+func TestOpusSilenceStereoAndAVHelpers(t *testing.T) {
+	if len(opusSilenceFrame) != 3 || opusSilenceFrame[0] != 0xFC || (opusSilenceFrame[0]&0x04) == 0 {
+		t.Fatalf("expected 3-byte stereo Opus silence TOC 0xFC, got %x", opusSilenceFrame)
+	}
+	if got := clampKeepaliveDuration(5 * time.Millisecond); got != 33*time.Millisecond {
+		t.Fatalf("expected min clamp 33ms, got %v", got)
+	}
+	if got := clampKeepaliveDuration(5 * time.Second); got != 2*time.Second {
+		t.Fatalf("expected max clamp 2s, got %v", got)
+	}
+
+	t0 := time.Unix(1700000000, 0)
+	clk := newAVSyncClock(true)
+	clk.StartAt(t0)
+	vT := clk.TargetAt(t0.Add(1000*time.Millisecond), 1000*time.Millisecond, true)
+	aT := clk.TargetAt(t0.Add(1000*time.Millisecond), 200*time.Millisecond, false)
+	if !vT.Equal(t0.Add(1000*time.Millisecond)) || !aT.Equal(t0.Add(200*time.Millisecond)) {
+		t.Fatalf("single-stream stutter shifted shared clock unexpectedly")
+	}
+
+	argsMux := strings.Join(buildYouTubeAVFFmpegArgs("https://v.example/vid", "", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 720, 2500000, 30, 42), " ")
+	if !strings.Contains(argsMux, "-ss 42 -i https://v.example/vid") || !strings.Contains(argsMux, "-map 0:a:0?") {
+		t.Fatalf("unexpected muxed ffmpeg args: %s", argsMux)
+	}
+	argsSplit := strings.Join(buildYouTubeAVFFmpegArgs("https://v.example/vid", "https://a.example/aud", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 720, 2500000, 30, 42), " ")
+	if !strings.Contains(argsSplit, "-ss 42 -i https://v.example/vid") || !strings.Contains(argsSplit, "-ss 42 -i https://a.example/aud") || !strings.Contains(argsSplit, "-map 1:a:0") {
+		t.Fatalf("unexpected split ffmpeg args: %s", argsSplit)
 	}
 }

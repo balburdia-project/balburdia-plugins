@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/pion/webrtc/v4/pkg/media/oggreader"
@@ -29,6 +30,8 @@ import (
 type VoicePlayer struct {
 	mu                    sync.Mutex
 	wsMu                  sync.Mutex
+	streamMu              sync.Mutex
+	renegMu               sync.Mutex
 	apiURL                string
 	botToken              string
 	botUserID             string
@@ -36,22 +39,37 @@ type VoicePlayer struct {
 	ytdlpPathFn           func() string
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
 
-	wsConn          *websocket.Conn
-	pubPC           *webrtc.PeerConnection
-	audioTrack      *webrtc.TrackLocalStaticSample
-	channelID       string
-	channelName     string
-	answerCh        chan string
-	pendingIce      []webrtc.ICECandidateInit
-	remoteDescReady bool
-	iceConnectedCh  chan struct{}
-	iceClosedOnce   bool
-	botSeenInRoom   bool
-	closing         bool
-	volumePercent   atomic.Int32
-	cachedTrackURL  string
-	cachedAudioURL  string
-	cachedAudioExp  time.Time
+	wsConn              *websocket.Conn
+	pubPC               *webrtc.PeerConnection
+	audioTrack          *webrtc.TrackLocalStaticSample
+	videoTrack          *webrtc.TrackLocalStaticSample
+	videoSender         *webrtc.RTPSender
+	videoTrackID        string
+	videoActive         bool
+	videoTrackSeq       atomic.Int64
+	lastIDR             []byte
+	pauseCancel         context.CancelFunc
+	pauseDone           chan struct{}
+	pauseGen            atomic.Int64
+	lastPLISent         atomic.Int64
+	channelID           string
+	channelName         string
+	answerCh            chan string
+	pendingIce          []webrtc.ICECandidateInit
+	remoteDescReady     bool
+	iceConnectedCh      chan struct{}
+	iceClosedOnce       bool
+	botSeenInRoom       bool
+	closing             bool
+	volumePercent       atomic.Int32
+	cachedTrackURL      string
+	cachedAudioURL      string
+	cachedAudioExp      time.Time
+	cachedVideoTrackURL string
+	cachedVideoQuality  string
+	cachedVideoURL      string
+	cachedVideoAudioURL string
+	cachedVideoExp      time.Time
 }
 
 func newVoicePlayer(
@@ -188,11 +206,19 @@ func (vp *VoicePlayer) EnsureConnected(channelID, channelName string) error {
 		return err
 	}
 
-	if _, err := pubPC.AddTrack(audioTrack); err != nil {
+	audioSender, err := pubPC.AddTrack(audioTrack)
+	if err != nil {
 		_ = pubPC.Close()
 		_ = wsConn.Close()
 		return err
 	}
+	go func(sender *webrtc.RTPSender) {
+		for {
+			if _, _, rErr := sender.ReadRTCP(); rErr != nil {
+				return
+			}
+		}
+	}(audioSender)
 
 	answerCh := make(chan string, 1)
 	iceConnectedCh := make(chan struct{})
@@ -203,6 +229,11 @@ func (vp *VoicePlayer) EnsureConnected(channelID, channelName string) error {
 	vp.wsMu.Unlock()
 	vp.pubPC = pubPC
 	vp.audioTrack = audioTrack
+	vp.videoTrack = nil
+	vp.videoSender = nil
+	vp.videoTrackID = ""
+	vp.videoActive = false
+	vp.lastIDR = nil
 	vp.channelID = channelID
 	vp.channelName = channelName
 	vp.answerCh = answerCh
@@ -438,15 +469,257 @@ func (vp *VoicePlayer) SendSpeaking(speaking bool) {
 	})
 }
 
+func (vp *VoicePlayer) SendScreenShareState(channelID string, sharing bool) {
+	if strings.TrimSpace(channelID) == "" {
+		return
+	}
+	payload := map[string]interface{}{
+		"channel_id":  channelID,
+		"is_muted":    false,
+		"is_deafened": true,
+		"has_screen":  sharing,
+		"has_camera":  false,
+	}
+	if sharing && vp.botUserID != "" {
+		payload["screen_stream_id"] = "screen_" + vp.botUserID
+	}
+	_ = vp.sendWSJSON(map[string]interface{}{
+		"type":    "voice_update",
+		"payload": payload,
+	})
+}
+
+// EnableVideoTrack hot-plugs an H.264 screen track onto the active publisher PeerConnection
+// without tearing down the existing audio track.
+func (vp *VoicePlayer) EnableVideoTrack() error {
+	vp.renegMu.Lock()
+	defer vp.renegMu.Unlock()
+
+	vp.mu.Lock()
+	pubPC := vp.pubPC
+	chanID := vp.channelID
+	answerCh := vp.answerCh
+	alreadyActive := vp.videoActive && vp.videoTrack != nil && vp.videoSender != nil
+	closing := vp.closing
+	vp.mu.Unlock()
+
+	if closing || pubPC == nil || chanID == "" || answerCh == nil {
+		return fmt.Errorf("conexao WebRTC nao inicializada para video")
+	}
+	if alreadyActive {
+		vp.SendScreenShareState(chanID, true)
+		return nil
+	}
+
+	trackID := fmt.Sprintf("video_screen_%d", vp.videoTrackSeq.Add(1))
+	videoTrack, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
+		trackID,
+		"screen_music",
+	)
+	if err != nil {
+		return err
+	}
+
+	videoSender, err := pubPC.AddTrack(videoTrack)
+	if err != nil {
+		return err
+	}
+
+	go func(sender *webrtc.RTPSender, vt *webrtc.TrackLocalStaticSample) {
+		for {
+			pkts, _, rErr := sender.ReadRTCP()
+			if rErr != nil {
+				return
+			}
+			needsIDR := false
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					needsIDR = true
+				}
+				if needsIDR {
+					break
+				}
+			}
+			if !needsIDR {
+				continue
+			}
+			nowMs := time.Now().UnixMilli()
+			prevMs := vp.lastPLISent.Load()
+			if nowMs-prevMs < 500 || !vp.lastPLISent.CompareAndSwap(prevMs, nowMs) {
+				continue
+			}
+			vp.mu.Lock()
+			var idr []byte
+			if len(vp.lastIDR) > 0 && !vp.closing && vp.videoTrack == vt {
+				idr = make([]byte, len(vp.lastIDR))
+				copy(idr, vp.lastIDR)
+			}
+			vp.mu.Unlock()
+			if len(idr) == 0 {
+				continue
+			}
+			if vp.streamMu.TryLock() {
+				_ = vt.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond})
+				vp.streamMu.Unlock()
+			}
+		}
+	}(videoSender, videoTrack)
+
+	select {
+	case <-answerCh:
+	default:
+	}
+
+	offer, err := pubPC.CreateOffer(nil)
+	if err != nil {
+		_ = pubPC.RemoveTrack(videoSender)
+		return err
+	}
+	if err := pubPC.SetLocalDescription(offer); err != nil {
+		_ = pubPC.RemoveTrack(videoSender)
+		return err
+	}
+
+	if err := vp.sendWSJSON(map[string]interface{}{
+		"type": "voice_sfu_pub_offer",
+		"payload": map[string]interface{}{
+			"channel_id": chanID,
+			"sdp":        offer.SDP,
+			"track_types": map[string]string{
+				"audio_music": "mic",
+				trackID:       "screen",
+			},
+			"stream_types": map[string]string{
+				"stream_music": "user",
+				"screen_music": "screen",
+			},
+			"reset": false,
+		},
+	}); err != nil {
+		_ = pubPC.RemoveTrack(videoSender)
+		return err
+	}
+
+	var answerSDP string
+	select {
+	case answerSDP = <-answerCh:
+	case <-time.After(10 * time.Second):
+		_ = pubPC.RemoveTrack(videoSender)
+		return fmt.Errorf("tempo esgotado ao ativar track de video no SFU")
+	}
+
+	if err := pubPC.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  answerSDP,
+	}); err != nil {
+		_ = pubPC.RemoveTrack(videoSender)
+		return err
+	}
+
+	vp.mu.Lock()
+	vp.videoTrack = videoTrack
+	vp.videoSender = videoSender
+	vp.videoTrackID = trackID
+	vp.videoActive = true
+	vp.lastIDR = nil
+	vp.mu.Unlock()
+
+	vp.SendScreenShareState(chanID, true)
+	log.Printf("[youtube-music] [stream] Track de video ativada via hotplug (%s)", trackID)
+	return nil
+}
+
+// DisableVideoTrack removes the active screen video track and closes the room screen tile
+// while keeping the audio track connected.
+func (vp *VoicePlayer) DisableVideoTrack() {
+	vp.StopPauseLoop()
+	vp.ClearLastIDR()
+
+	vp.renegMu.Lock()
+	defer vp.renegMu.Unlock()
+
+	vp.mu.Lock()
+	pubPC := vp.pubPC
+	chanID := vp.channelID
+	answerCh := vp.answerCh
+	sender := vp.videoSender
+	wasActive := vp.videoActive || sender != nil
+	vp.videoTrack = nil
+	vp.videoSender = nil
+	vp.videoTrackID = ""
+	vp.videoActive = false
+	vp.mu.Unlock()
+
+	if !wasActive {
+		return
+	}
+
+	if chanID != "" {
+		vp.SendScreenShareState(chanID, false)
+	}
+
+	if pubPC != nil && sender != nil && pubPC.ConnectionState() != webrtc.PeerConnectionStateClosed {
+		_ = pubPC.RemoveTrack(sender)
+		if chanID != "" && answerCh != nil {
+			select {
+			case <-answerCh:
+			default:
+			}
+			if offer, err := pubPC.CreateOffer(nil); err == nil {
+				if err := pubPC.SetLocalDescription(offer); err == nil {
+					if err := vp.sendWSJSON(map[string]interface{}{
+						"type": "voice_sfu_pub_offer",
+						"payload": map[string]interface{}{
+							"channel_id": chanID,
+							"sdp":        offer.SDP,
+							"track_types": map[string]string{
+								"audio_music": "mic",
+							},
+							"stream_types": map[string]string{
+								"stream_music": "user",
+							},
+							"reset": false,
+						},
+					}); err == nil {
+						select {
+						case answerSDP := <-answerCh:
+							_ = pubPC.SetRemoteDescription(webrtc.SessionDescription{
+								Type: webrtc.SDPTypeAnswer,
+								SDP:  answerSDP,
+							})
+						case <-time.After(5 * time.Second):
+						}
+					}
+				}
+			}
+		}
+	}
+	log.Printf("[youtube-music] [stream] Track de video desativada (retornando para somente audio)")
+}
+
 func (vp *VoicePlayer) Disconnect() {
+	vp.StopPauseLoop()
+
 	vp.mu.Lock()
 	vp.closing = true
 	chanID := vp.channelID
 	pubPC := vp.pubPC
+	wasSharing := vp.videoActive
 	vp.channelID = ""
 	vp.channelName = ""
 	vp.pubPC = nil
 	vp.audioTrack = nil
+	vp.videoTrack = nil
+	vp.videoSender = nil
+	vp.videoTrackID = ""
+	vp.videoActive = false
+	vp.lastIDR = nil
 	vp.answerCh = nil
 	vp.remoteDescReady = false
 	vp.pendingIce = nil
@@ -454,6 +727,9 @@ func (vp *VoicePlayer) Disconnect() {
 	vp.mu.Unlock()
 
 	if chanID != "" {
+		if wasSharing {
+			vp.SendScreenShareState(chanID, false)
+		}
 		_ = vp.sendWSJSON(map[string]interface{}{
 			"type": "voice_leave",
 			"payload": map[string]interface{}{
@@ -606,6 +882,11 @@ func (vp *VoicePlayer) PlayStream(
 	isPausedFn func() bool,
 	onProgressSec func(sec int),
 ) (finishedNormally bool, err error) {
+	vp.BeginPlaybackEpoch()
+	vp.StopPauseLoop()
+	vp.streamMu.Lock()
+	defer vp.streamMu.Unlock()
+
 	vp.mu.Lock()
 	track := vp.audioTrack
 	vp.mu.Unlock()
@@ -826,10 +1107,14 @@ func (vp *VoicePlayer) playStreamWithAudioURL(
 				wasPaused = true
 				vp.SendSpeaking(false)
 			}
+			_ = track.WriteSample(media.Sample{
+				Data:     opusSilenceFrame,
+				Duration: 20 * time.Millisecond,
+			})
 			select {
 			case <-ctx.Done():
 				return wroteAnyFrame, false, nil
-			case <-time.After(60 * time.Millisecond):
+			case <-time.After(20 * time.Millisecond):
 			}
 			continue
 		} else if wasPaused {

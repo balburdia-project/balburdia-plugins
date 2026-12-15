@@ -1,7 +1,7 @@
 {
   "id": "youtube-music",
   "name": "Balburdia Music",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "description": "Reprodutor de musicas e playlists do YouTube em tempo real com card interativo no canal selecionado, busca por nome ou link e gerenciamento visual da fila.",
   "description_en": "Real-time YouTube music and playlist player with an interactive channel card, search by name or URL, and visual queue controls.",
   "author": "Balburdia Project",
@@ -74,6 +74,27 @@
       "min": 5,
       "max": 3600,
       "default": 30
+    },
+    {
+      "key": "enable_video_streaming",
+      "type": "boolean",
+      "label": "Permitir transmissao de video na tela",
+      "label_en": "Allow screen video streaming",
+      "description": "Quando desmarcado, o bot reproduz apenas audio como padrao. Quando marcado, habilita o botao no player para transmitir o video do YouTube na tela em tempo real.",
+      "description_en": "When disabled, the bot plays audio only. When enabled, unlocks the player button to hot-plug YouTube video streaming to the voice room screen.",
+      "default": false
+    },
+    {
+      "key": "video_quality",
+      "type": "select",
+      "label": "Qualidade do video na tela",
+      "label_en": "Screen Video Quality",
+      "default": "720p",
+      "options": [
+        { "value": "480p", "label": "480p (1,5 Mbps - mais leve)", "label_en": "480p (1.5 Mbps - lightweight)" },
+        { "value": "720p", "label": "720p (2,5 Mbps - recomendado)", "label_en": "720p (2.5 Mbps - recommended)" },
+        { "value": "1080p", "label": "1080p (4 Mbps)", "label_en": "1080p (4 Mbps)" }
+      ]
     },
     {
       "key": "youtube_cookies",

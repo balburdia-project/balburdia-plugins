@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.2.11"
+	pluginVersion    = "0.2.12"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -131,14 +131,16 @@ func isYouTubeAgeRestrictedError(errText string) bool {
 }
 
 type PluginConfig struct {
-	TextChannelID      string `json:"text_channel_id"`
-	BotName            string `json:"bot_name"`
-	BotAvatarURL       string `json:"bot_avatar_url"`
-	AutoDeleteRequests bool   `json:"auto_delete_requests"`
-	DefaultVolume      int    `json:"default_volume"`
-	MaxPlaylistItems   int    `json:"max_playlist_items"`
-	IdleTimeoutSeconds int    `json:"idle_timeout_seconds"`
-	YouTubeCookies     string `json:"youtube_cookies"`
+	TextChannelID        string `json:"text_channel_id"`
+	BotName              string `json:"bot_name"`
+	BotAvatarURL         string `json:"bot_avatar_url"`
+	AutoDeleteRequests   bool   `json:"auto_delete_requests"`
+	DefaultVolume        int    `json:"default_volume"`
+	MaxPlaylistItems     int    `json:"max_playlist_items"`
+	IdleTimeoutSeconds   int    `json:"idle_timeout_seconds"`
+	EnableVideoStreaming bool   `json:"enable_video_streaming"`
+	VideoQuality         string `json:"video_quality"`
+	YouTubeCookies       string `json:"youtube_cookies"`
 }
 
 type PersistedState struct {
@@ -178,6 +180,9 @@ type BotCardPayload struct {
 	Shuffle           bool               `json:"shuffle"`
 	LoopMode          string             `json:"loop_mode"` // "off" | "track" | "queue"
 	Volume            int                `json:"volume"`
+	VideoAllowed      bool               `json:"video_allowed"`
+	VideoEnabled      bool               `json:"video_enabled"`
+	VideoQuality      string             `json:"video_quality,omitempty"`
 	ElapsedSec        int                `json:"elapsed_sec"`
 	DurationSec       int                `json:"duration_sec"`
 	PositionUpdatedAt int64              `json:"position_updated_at,omitempty"`
@@ -247,6 +252,7 @@ type PlayerEngine struct {
 	shuffle          bool
 	loopMode         string
 	volume           int
+	videoEnabled     bool
 	statusNote       string
 
 	playbackCancel    context.CancelFunc
@@ -262,11 +268,13 @@ type PlayerEngine struct {
 
 func defaultConfig() PluginConfig {
 	return PluginConfig{
-		BotName:            "Balburdia Music",
-		AutoDeleteRequests: true,
-		DefaultVolume:      70,
-		MaxPlaylistItems:   150,
-		IdleTimeoutSeconds: 30,
+		BotName:              "Balburdia Music",
+		AutoDeleteRequests:   true,
+		DefaultVolume:        70,
+		MaxPlaylistItems:     150,
+		IdleTimeoutSeconds:   30,
+		EnableVideoStreaming: false,
+		VideoQuality:         "720p",
 	}
 }
 
@@ -375,6 +383,13 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 	if v, ok := m["idle_timeout_seconds"].(float64); ok && v >= 5 && v <= 3600 {
 		cfg.IdleTimeoutSeconds = int(v)
 	}
+	if v, ok := m["enable_video_streaming"].(bool); ok {
+		cfg.EnableVideoStreaming = v
+	}
+	if v, ok := m["video_quality"].(string); ok {
+		normQual, _ := resolveVideoQualityProfile(v)
+		cfg.VideoQuality = normQual
+	}
 	if v, ok := m["youtube_cookies"].(string); ok {
 		cfg.YouTubeCookies = v
 	}
@@ -382,6 +397,21 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 	e.mu.Lock()
 	oldChan := e.cfg.TextChannelID
 	e.cfg = cfg
+	videoTurnedOffByConfig := false
+	needFallbackRestart := false
+	fallbackSec := 0
+	if !cfg.EnableVideoStreaming && e.videoEnabled {
+		e.videoEnabled = false
+		videoTurnedOffByConfig = true
+		if e.current != nil && e.voiceChannelID != "" {
+			fallbackSec = e.snapshotCurrentElapsedLocked()
+			if !e.isPaused {
+				needFallbackRestart = true
+			} else {
+				e.elapsedSec = fallbackSec
+			}
+		}
+	}
 	if e.volume == 0 || !e.isPlaying {
 		e.volume = cfg.DefaultVolume
 	}
@@ -390,10 +420,17 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 			e.playerMsgID = ""
 		}
 	}
+	if needFallbackRestart {
+		e.statusNote = "Transmissao de video desativada nas configuracoes - tocando somente audio."
+		e.startCurrentTrackLocked(fallbackSec)
+	}
 	curVol := e.volume
 	e.mu.Unlock()
 	if e.voicePlayer != nil {
 		e.voicePlayer.SetVolume(curVol)
+		if videoTurnedOffByConfig && !needFallbackRestart {
+			go e.voicePlayer.DisableVideoTrack()
+		}
 	}
 
 	if normCookies := normalizeCookiesContent(cfg.YouTubeCookies); normCookies != "" {
@@ -474,6 +511,9 @@ func (e *PlayerEngine) buildCardJSONLocked() string {
 		Shuffle:           e.shuffle,
 		LoopMode:          e.loopMode,
 		Volume:            e.volume,
+		VideoAllowed:      e.cfg.EnableVideoStreaming,
+		VideoEnabled:      e.cfg.EnableVideoStreaming && e.videoEnabled,
+		VideoQuality:      e.cfg.VideoQuality,
 		ElapsedSec:        e.elapsedSec,
 		DurationSec:       durationSec,
 		PositionUpdatedAt: posUpdatedAt,
@@ -1049,6 +1089,17 @@ func (e *PlayerEngine) scheduleEmptyRoomDisconnectLocked() {
 	})
 }
 
+func (e *PlayerEngine) snapshotCurrentElapsedLocked() int {
+	elapsed := max(0, e.elapsedSec)
+	if e.current != nil && e.isPlaying && !e.isPaused && e.audioFlowing && e.positionUpdatedAt > 0 {
+		elapsed += int((time.Now().UnixMilli() - e.positionUpdatedAt) / 1000)
+		if e.current.DurationSec > 0 && elapsed > e.current.DurationSec {
+			elapsed = e.current.DurationSec
+		}
+	}
+	return elapsed
+}
+
 func (e *PlayerEngine) stopPlaybackLocked() {
 	if e.playbackCancel != nil {
 		e.playbackCancel()
@@ -1081,8 +1132,10 @@ func (e *PlayerEngine) startCurrentTrackLocked(startSec int) {
 	voiceID := e.voiceChannelID
 	voiceName := e.voiceChannelName
 	vol := e.volume
+	wantVideo := e.cfg.EnableVideoStreaming && e.videoEnabled
+	videoQuality := e.cfg.VideoQuality
 
-	go e.runPlaybackWorker(ctx, gen, track, voiceID, voiceName, vol, startSec)
+	go e.runPlaybackWorker(ctx, gen, track, voiceID, voiceName, vol, startSec, wantVideo, videoQuality)
 }
 
 func (e *PlayerEngine) runPlaybackWorker(
@@ -1091,8 +1144,10 @@ func (e *PlayerEngine) runPlaybackWorker(
 	track QueueTrack,
 	voiceID, voiceName string,
 	volumePercent, startSec int,
+	wantVideo bool,
+	videoQuality string,
 ) {
-	log.Printf("[youtube-music] [player] Tocando %q (%s) inicio=%s vol=%d%% sala=%q", track.Title, track.DurationLabel, formatDuration(startSec), volumePercent, voiceName)
+	log.Printf("[youtube-music] [player] Tocando %q (%s) inicio=%s vol=%d%% video=%v sala=%q", track.Title, track.DurationLabel, formatDuration(startSec), volumePercent, wantVideo, voiceName)
 	if err := e.voicePlayer.EnsureConnected(voiceID, voiceName); err != nil {
 		if ctx.Err() != nil {
 			return
@@ -1113,41 +1168,93 @@ func (e *PlayerEngine) runPlaybackWorker(
 		return
 	}
 
-	finishedNormally, err := e.voicePlayer.PlayStream(
-		ctx,
-		track.URL,
-		volumePercent,
-		startSec,
-		func() bool {
-			e.mu.Lock()
-			paused := e.isPaused
-			e.mu.Unlock()
-			return paused
-		},
-		func(sec int) {
-			shouldSync := false
+	isPausedFn := func() bool {
+		e.mu.Lock()
+		paused := e.isPaused
+		e.mu.Unlock()
+		return paused
+	}
+	onProgressSec := func(sec int) {
+		shouldSync := false
+		e.mu.Lock()
+		if e.playbackGen == gen {
+			e.elapsedSec = sec
+			e.positionUpdatedAt = time.Now().UnixMilli()
+			if !e.audioFlowing {
+				e.audioFlowing = true
+				shouldSync = true
+			}
+		}
+		e.mu.Unlock()
+		if shouldSync {
+			go func() {
+				_ = e.syncPlayerMessage()
+			}()
+		}
+	}
+
+	var finishedNormally bool
+	var err error
+	playedWithVideo := false
+
+	if wantVideo {
+		if enableErr := e.voicePlayer.EnableVideoTrack(); enableErr != nil {
+			log.Printf("[youtube-music] [stream] Nao foi possivel ativar video na tela (%v) - seguindo somente audio", enableErr)
+			e.voicePlayer.DisableVideoTrack()
 			e.mu.Lock()
 			if e.playbackGen == gen {
-				e.elapsedSec = sec
-				e.positionUpdatedAt = time.Now().UnixMilli()
-				if !e.audioFlowing {
-					e.audioFlowing = true
-					shouldSync = true
-				}
+				e.statusNote = "Video indisponivel para esta faixa - tocando somente audio."
 			}
 			e.mu.Unlock()
-			if shouldSync {
-				go func() {
-					_ = e.syncPlayerMessage()
-				}()
+		} else {
+			wroteAny, videoFinished, videoErr := e.voicePlayer.PlayVideoStream(
+				ctx,
+				track.URL,
+				videoQuality,
+				volumePercent,
+				startSec,
+				onProgressSec,
+			)
+			if ctx.Err() != nil {
+				return
 			}
-		},
-	)
+			if videoErr != nil && !wroteAny {
+				log.Printf("[youtube-music] [stream] Falha ao iniciar video (%v) - fallback automatico para somente audio", videoErr)
+				e.voicePlayer.DisableVideoTrack()
+				e.mu.Lock()
+				if e.playbackGen == gen {
+					e.statusNote = "Video indisponivel para esta faixa - tocando somente audio."
+				}
+				e.mu.Unlock()
+			} else {
+				playedWithVideo = true
+				finishedNormally = videoFinished
+				err = videoErr
+			}
+		}
+	} else {
+		e.voicePlayer.DisableVideoTrack()
+	}
+
+	if !playedWithVideo {
+		if ctx.Err() != nil {
+			return
+		}
+		finishedNormally, err = e.voicePlayer.PlayStream(
+			ctx,
+			track.URL,
+			volumePercent,
+			startSec,
+			isPausedFn,
+			onProgressSec,
+		)
+	}
 
 	if ctx.Err() != nil {
 		return
 	}
 
+	disableScreenAfter := false
 	e.mu.Lock()
 	if e.playbackGen != gen {
 		e.mu.Unlock()
@@ -1187,6 +1294,7 @@ func (e *PlayerEngine) runPlaybackWorker(
 			e.isPlaying = false
 			e.isPaused = false
 			e.stopPlaybackLocked()
+			disableScreenAfter = playedWithVideo
 			if err == nil {
 				e.statusNote = "Fila encerrada."
 				log.Printf("[youtube-music] [player] Faixa %q finalizada - fila vazia", track.Title)
@@ -1195,6 +1303,9 @@ func (e *PlayerEngine) runPlaybackWorker(
 		}
 	}
 	e.mu.Unlock()
+	if disableScreenAfter {
+		go e.voicePlayer.DisableVideoTrack()
+	}
 	_ = e.syncPlayerMessage()
 }
 
@@ -1380,19 +1491,42 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 		return map[string]interface{}{"ok": true, "message": fmt.Sprintf("%d faixa(s) adicionada(s) na fila.", added)}
 
 	case "play_pause":
+		var pauseLoopEpoch int64
+		startPauseLoop := false
 		e.mu.Lock()
 		if e.current != nil {
-			e.isPaused = !e.isPaused
-			e.isPlaying = !e.isPaused
-			if e.isPaused {
-				e.statusNote = "Reproducao pausada por " + reqBy
-				log.Printf("[youtube-music] [player] Pausado por %s", reqBy)
-			} else {
-				if e.audioFlowing {
-					e.positionUpdatedAt = time.Now().UnixMilli()
+			videoMode := e.cfg.EnableVideoStreaming && e.videoEnabled
+			if videoMode {
+				if !e.isPaused {
+					savedSec := e.snapshotCurrentElapsedLocked()
+					e.stopPlaybackLocked()
+					pauseLoopEpoch = e.voicePlayer.BeginPlaybackEpoch()
+					e.isPaused = true
+					e.isPlaying = false
+					e.elapsedSec = savedSec
+					e.statusNote = "Reproducao pausada por " + reqBy
+					startPauseLoop = true
+					log.Printf("[youtube-music] [player] Pausado (video) em %s por %s", formatDuration(savedSec), reqBy)
+				} else {
+					resumeSec := max(0, e.elapsedSec)
+					e.statusNote = "Reproducao retomada por " + reqBy
+					e.startCurrentTrackLocked(resumeSec)
+					log.Printf("[youtube-music] [player] Retomado (video) em %s por %s", formatDuration(resumeSec), reqBy)
 				}
-				e.statusNote = "Reproducao retomada por " + reqBy
-				log.Printf("[youtube-music] [player] Retomado por %s", reqBy)
+			} else {
+				e.isPaused = !e.isPaused
+				e.isPlaying = !e.isPaused
+				if e.isPaused {
+					e.elapsedSec = e.snapshotCurrentElapsedLocked()
+					e.statusNote = "Reproducao pausada por " + reqBy
+					log.Printf("[youtube-music] [player] Pausado por %s", reqBy)
+				} else {
+					if e.audioFlowing {
+						e.positionUpdatedAt = time.Now().UnixMilli()
+					}
+					e.statusNote = "Reproducao retomada por " + reqBy
+					log.Printf("[youtube-music] [player] Retomado por %s", reqBy)
+				}
 			}
 		} else if len(e.queue) > 0 {
 			first := e.queue[0]
@@ -1406,8 +1540,55 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 			e.startCurrentTrackLocked(0)
 		}
 		e.mu.Unlock()
+		if startPauseLoop {
+			e.voicePlayer.StartPauseLoopForEpoch(pauseLoopEpoch)
+		}
 		_ = e.syncPlayerMessage()
 		return map[string]interface{}{"ok": true}
+
+	case "toggle_video":
+		e.mu.Lock()
+		if !e.cfg.EnableVideoStreaming {
+			e.mu.Unlock()
+			return map[string]interface{}{"ok": false, "error": "Transmissao de video esta desativada nas configuracoes do plugin."}
+		}
+		e.videoEnabled = !e.videoEnabled
+		nowEnabled := e.videoEnabled
+		if nowEnabled {
+			e.statusNote = "Modo video ativado por " + reqBy
+		} else {
+			e.statusNote = "Modo video desativado por " + reqBy
+		}
+		log.Printf("[youtube-music] [player] Modo video=%v por %s", nowEnabled, reqBy)
+
+		disableScreenNow := false
+		startPauseLoop := false
+		var pauseLoopEpoch int64
+		if e.current != nil && e.voiceChannelID != "" {
+			resumeSec := e.snapshotCurrentElapsedLocked()
+			if !e.isPaused {
+				e.startCurrentTrackLocked(resumeSec)
+			} else {
+				e.elapsedSec = resumeSec
+				if !nowEnabled {
+					disableScreenNow = true
+				}
+			}
+		} else if !nowEnabled {
+			disableScreenNow = true
+		} else if e.isPaused {
+			pauseLoopEpoch = e.voicePlayer.BeginPlaybackEpoch()
+			startPauseLoop = true
+		}
+		e.mu.Unlock()
+		if disableScreenNow {
+			e.voicePlayer.DisableVideoTrack()
+		}
+		if startPauseLoop {
+			e.voicePlayer.StartPauseLoopForEpoch(pauseLoopEpoch)
+		}
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "video_enabled": nowEnabled}
 
 	case "seek":
 		targetSec, parseErr := strconv.Atoi(strings.TrimSpace(req.Value))
@@ -1438,6 +1619,7 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 		return map[string]interface{}{"ok": true}
 
 	case "next":
+		disableScreenAfter := false
 		e.mu.Lock()
 		if e.current != nil {
 			e.stopPlaybackLocked()
@@ -1457,9 +1639,13 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 				e.isPaused = false
 				e.statusNote = "Fila encerrada (" + reqBy + ")."
 				e.scheduleIdleDisconnectLocked()
+				disableScreenAfter = true
 			}
 		}
 		e.mu.Unlock()
+		if disableScreenAfter {
+			go e.voicePlayer.DisableVideoTrack()
+		}
 		_ = e.syncPlayerMessage()
 		return map[string]interface{}{"ok": true}
 
