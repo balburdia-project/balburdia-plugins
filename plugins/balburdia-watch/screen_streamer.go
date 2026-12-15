@@ -62,8 +62,18 @@ type ScreenStreamer struct {
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
 }
 
-// 3-byte 20ms Opus DTX silence frame keeps browser WebRTC jitter buffers alive during seeks/pause.
-var opusSilenceFrame = []byte{0xF8, 0xFF, 0xFE}
+// 3-byte 20ms stereo Opus DTX silence frame matches libopus -ac 2 and keeps browser WebRTC jitter buffers alive during seeks/pause.
+var opusSilenceFrame = []byte{0xFC, 0xFF, 0xFE}
+
+func clampKeepaliveDuration(d time.Duration) time.Duration {
+	if d < 33*time.Millisecond {
+		return 33 * time.Millisecond
+	}
+	if d > 2*time.Second {
+		return 2 * time.Second
+	}
+	return d
+}
 
 func NewScreenStreamer(
 	apiURL, botToken, botUserID string,
@@ -590,14 +600,15 @@ func (ss *ScreenStreamer) StartPauseLoopForEpoch(epoch int64) {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 
-		// Emit one immediate keyframe when entering pause so the frozen scene stays crisp.
+		// Emit one immediate keyframe when entering pause without advancing video RTP clock by +1s.
 		ss.streamMu.Lock()
 		if pCtx.Err() == nil && ss.pauseGen.Load() == epoch {
-			_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+			_ = vt.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond})
 		}
 		ss.streamMu.Unlock()
 
-		tickCount := 0
+		lastVideoWrite := time.Now()
+		lastAudioWrite := time.Now()
 		for {
 			select {
 			case <-pCtx.Done():
@@ -606,9 +617,17 @@ func (ss *ScreenStreamer) StartPauseLoopForEpoch(epoch int64) {
 				if ss.pauseGen.Load() != epoch {
 					return
 				}
-				tickCount++
-				emitVideo := tickCount%50 == 0
-				if !emitVideo && at == nil {
+				now := time.Now()
+				videoElapsed := now.Sub(lastVideoWrite)
+				emitVideo := videoElapsed >= time.Second
+				audioSteps := 0
+				if at != nil {
+					audioSteps = int(now.Sub(lastAudioWrite) / (20 * time.Millisecond))
+					if audioSteps > 5 {
+						audioSteps = 5
+					}
+				}
+				if !emitVideo && audioSteps == 0 {
 					continue
 				}
 				ss.streamMu.Lock()
@@ -618,10 +637,22 @@ func (ss *ScreenStreamer) StartPauseLoopForEpoch(epoch int64) {
 				}
 				var wErr error
 				if emitVideo {
-					wErr = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second})
+					wErr = vt.WriteSample(media.Sample{
+						Data:     idr,
+						Duration: clampKeepaliveDuration(videoElapsed),
+					})
+					if wErr == nil {
+						lastVideoWrite = now
+					}
 				}
-				if wErr == nil && at != nil {
-					wErr = at.WriteSample(media.Sample{Data: opusSilenceFrame, Duration: 20 * time.Millisecond})
+				if wErr == nil && at != nil && audioSteps > 0 {
+					for i := 0; i < audioSteps; i++ {
+						wErr = at.WriteSample(media.Sample{Data: opusSilenceFrame, Duration: 20 * time.Millisecond})
+						if wErr != nil {
+							break
+						}
+						lastAudioWrite = lastAudioWrite.Add(20 * time.Millisecond)
+					}
 				}
 				ss.streamMu.Unlock()
 				if wErr != nil {
@@ -1105,6 +1136,7 @@ func (ss *ScreenStreamer) StreamAV(
 		defer close(seekSilenceDone)
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
+		lastAudioWrite := time.Now()
 		for {
 			select {
 			case <-seekSilenceCtx.Done():
@@ -1113,11 +1145,21 @@ func (ss *ScreenStreamer) StreamAV(
 				if seekSilenceCtx.Err() != nil {
 					return
 				}
-				if wErr := audioTrack.WriteSample(media.Sample{
-					Data:     opusSilenceFrame,
-					Duration: 20 * time.Millisecond,
-				}); wErr != nil {
-					return
+				now := time.Now()
+				audioSteps := int(now.Sub(lastAudioWrite) / (20 * time.Millisecond))
+				if audioSteps <= 0 {
+					audioSteps = 1
+				} else if audioSteps > 5 {
+					audioSteps = 5
+				}
+				for i := 0; i < audioSteps; i++ {
+					if wErr := audioTrack.WriteSample(media.Sample{
+						Data:     opusSilenceFrame,
+						Duration: 20 * time.Millisecond,
+					}); wErr != nil {
+						return
+					}
+					lastAudioWrite = lastAudioWrite.Add(20 * time.Millisecond)
 				}
 			}
 		}
@@ -1143,9 +1185,10 @@ func (ss *ScreenStreamer) StreamAV(
 				return
 			case <-time.After(250 * time.Millisecond):
 			}
-			if wErr := videoTrack.WriteSample(media.Sample{Data: idr, Duration: time.Second}); wErr != nil {
+			if wErr := videoTrack.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond}); wErr != nil {
 				return
 			}
+			lastVideoWrite := time.Now()
 			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -1156,9 +1199,14 @@ func (ss *ScreenStreamer) StreamAV(
 					if seekVideoCtx.Err() != nil {
 						return
 					}
-					if wErr := videoTrack.WriteSample(media.Sample{Data: idr, Duration: time.Second}); wErr != nil {
+					now := time.Now()
+					if wErr := videoTrack.WriteSample(media.Sample{
+						Data:     idr,
+						Duration: clampKeepaliveDuration(now.Sub(lastVideoWrite)),
+					}); wErr != nil {
 						return
 					}
+					lastVideoWrite = now
 				}
 			}
 		}(cachedIDR)

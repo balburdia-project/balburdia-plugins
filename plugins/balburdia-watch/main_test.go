@@ -432,5 +432,23 @@ func TestJumpQueueLockedRemovesSkippedItems(t *testing.T) {
 	}
 }
 
+func TestOpusSilenceFrameIsStereoAndKeepaliveClamped(t *testing.T) {
+	if len(opusSilenceFrame) != 3 {
+		t.Fatalf("expected 3-byte Opus silence frame, got %d bytes", len(opusSilenceFrame))
+	}
+	if opusSilenceFrame[0] != 0xFC || (opusSilenceFrame[0]&0x04) == 0 {
+		t.Fatalf("expected stereo Opus TOC 0xFC (stereo bit set), got 0x%02X", opusSilenceFrame[0])
+	}
+	if got := clampKeepaliveDuration(5 * time.Millisecond); got != 33*time.Millisecond {
+		t.Fatalf("expected minimum keepalive clamp 33ms, got %v", got)
+	}
+	if got := clampKeepaliveDuration(5 * time.Second); got != 2*time.Second {
+		t.Fatalf("expected maximum keepalive clamp 2s, got %v", got)
+	}
+	if got := clampKeepaliveDuration(1 * time.Second); got != 1*time.Second {
+		t.Fatalf("expected 1s duration unchanged, got %v", got)
+	}
+}
+
 
 
