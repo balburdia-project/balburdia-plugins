@@ -493,7 +493,7 @@ func (vp *VoicePlayer) StopPauseLoop() {
 	}
 }
 
-// StartPauseLoopForEpoch repeats the last IDR keyframe at ~1 FPS and sends stereo 20ms Opus silence frames while paused.
+// StartPauseLoopForEpoch repeats the last IDR keyframe at ~1 FPS (when video is active) and sends stereo 20ms Opus silence frames while paused.
 func (vp *VoicePlayer) StartPauseLoopForEpoch(epoch int64) {
 	if vp.pauseGen.Load() != epoch {
 		return
@@ -504,13 +504,20 @@ func (vp *VoicePlayer) StartPauseLoopForEpoch(epoch int64) {
 	}
 
 	vp.mu.Lock()
-	if len(vp.lastIDR) == 0 || vp.videoTrack == nil || vp.closing || vp.pauseGen.Load() != epoch {
+	hasVideo := len(vp.lastIDR) > 0 && vp.videoTrack != nil
+	hasAudio := vp.audioTrack != nil
+	if (!hasVideo && !hasAudio) || vp.closing || vp.pauseGen.Load() != epoch {
 		vp.mu.Unlock()
 		return
 	}
-	idr := make([]byte, len(vp.lastIDR))
-	copy(idr, vp.lastIDR)
+	var idr []byte
 	vt := vp.videoTrack
+	if hasVideo {
+		idr = make([]byte, len(vp.lastIDR))
+		copy(idr, vp.lastIDR)
+	} else {
+		vt = nil
+	}
 	at := vp.audioTrack
 	pCtx, pCancel := context.WithCancel(context.Background())
 	pDone := make(chan struct{})
@@ -523,12 +530,16 @@ func (vp *VoicePlayer) StartPauseLoopForEpoch(epoch int64) {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 
+		vp.SendSpeaking(false)
+
 		// Emit one immediate keyframe without advancing video RTP timestamps by +1s.
-		vp.streamMu.Lock()
-		if pCtx.Err() == nil && vp.pauseGen.Load() == epoch {
-			_ = vt.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond})
+		if hasVideo && vt != nil {
+			vp.streamMu.Lock()
+			if pCtx.Err() == nil && vp.pauseGen.Load() == epoch {
+				_ = vt.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond})
+			}
+			vp.streamMu.Unlock()
 		}
-		vp.streamMu.Unlock()
 
 		lastVideoWrite := time.Now()
 		lastAudioWrite := time.Now()
@@ -542,7 +553,7 @@ func (vp *VoicePlayer) StartPauseLoopForEpoch(epoch int64) {
 				}
 				now := time.Now()
 				videoElapsed := now.Sub(lastVideoWrite)
-				emitVideo := videoElapsed >= time.Second
+				emitVideo := hasVideo && vt != nil && videoElapsed >= time.Second
 				audioSteps := 0
 				if at != nil {
 					audioSteps = int(now.Sub(lastAudioWrite) / (20 * time.Millisecond))

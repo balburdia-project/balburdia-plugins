@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.2.12"
+	pluginVersion    = "0.2.13"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -1496,36 +1496,28 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 		e.mu.Lock()
 		if e.current != nil {
 			videoMode := e.cfg.EnableVideoStreaming && e.videoEnabled
-			if videoMode {
-				if !e.isPaused {
-					savedSec := e.snapshotCurrentElapsedLocked()
-					e.stopPlaybackLocked()
-					pauseLoopEpoch = e.voicePlayer.BeginPlaybackEpoch()
-					e.isPaused = true
-					e.isPlaying = false
-					e.elapsedSec = savedSec
-					e.statusNote = "Reproducao pausada por " + reqBy
-					startPauseLoop = true
+			if !e.isPaused {
+				savedSec := e.snapshotCurrentElapsedLocked()
+				e.stopPlaybackLocked()
+				pauseLoopEpoch = e.voicePlayer.BeginPlaybackEpoch()
+				e.isPaused = true
+				e.isPlaying = false
+				e.elapsedSec = savedSec
+				e.statusNote = "Reproducao pausada por " + reqBy
+				startPauseLoop = true
+				if videoMode {
 					log.Printf("[youtube-music] [player] Pausado (video) em %s por %s", formatDuration(savedSec), reqBy)
 				} else {
-					resumeSec := max(0, e.elapsedSec)
-					e.statusNote = "Reproducao retomada por " + reqBy
-					e.startCurrentTrackLocked(resumeSec)
-					log.Printf("[youtube-music] [player] Retomado (video) em %s por %s", formatDuration(resumeSec), reqBy)
+					log.Printf("[youtube-music] [player] Pausado em %s por %s", formatDuration(savedSec), reqBy)
 				}
 			} else {
-				e.isPaused = !e.isPaused
-				e.isPlaying = !e.isPaused
-				if e.isPaused {
-					e.elapsedSec = e.snapshotCurrentElapsedLocked()
-					e.statusNote = "Reproducao pausada por " + reqBy
-					log.Printf("[youtube-music] [player] Pausado por %s", reqBy)
+				resumeSec := max(0, e.elapsedSec)
+				e.statusNote = "Reproducao retomada por " + reqBy
+				e.startCurrentTrackLocked(resumeSec)
+				if videoMode {
+					log.Printf("[youtube-music] [player] Retomado (video) em %s por %s", formatDuration(resumeSec), reqBy)
 				} else {
-					if e.audioFlowing {
-						e.positionUpdatedAt = time.Now().UnixMilli()
-					}
-					e.statusNote = "Reproducao retomada por " + reqBy
-					log.Printf("[youtube-music] [player] Retomado por %s", reqBy)
+					log.Printf("[youtube-music] [player] Retomado em %s por %s", formatDuration(resumeSec), reqBy)
 				}
 			}
 		} else if len(e.queue) > 0 {
@@ -1572,6 +1564,8 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 				e.elapsedSec = resumeSec
 				if !nowEnabled {
 					disableScreenNow = true
+					pauseLoopEpoch = e.voicePlayer.BeginPlaybackEpoch()
+					startPauseLoop = true
 				}
 			}
 		} else if !nowEnabled {
