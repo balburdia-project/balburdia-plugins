@@ -718,6 +718,15 @@ func (e *WatchEngine) startCurrentTrackLocked(startSec int, preserveSelectedStre
 	go e.runTrackLoop(ctx, seq, track, voiceID, voiceName, volumePercent, quality, fps, audioIdx, subIdx, startSec)
 }
 
+func findSubtitleOption(streams []WatchStreamOption, idx int) (WatchStreamOption, bool) {
+	for _, s := range streams {
+		if s.Index == idx {
+			return s, true
+		}
+	}
+	return WatchStreamOption{}, false
+}
+
 func (e *WatchEngine) runTrackLoop(
 	ctx context.Context,
 	seq int64,
@@ -739,10 +748,53 @@ func (e *WatchEngine) runTrackLoop(
 		return
 	}
 
+	jellyfinSubIdx := subIdx
+	localSubPath := ""
+	subMode := "off"
+	if subIdx >= 0 {
+		opt, found := findSubtitleOption(track.SubtitleStreams, subIdx)
+		canLocalSub := (!found || opt.IsText || opt.Codec == "") && ffmpegSupportsSubtitlesFilter(findFFmpegBinary())
+		if canLocalSub {
+			dlCtx, dlCancel := context.WithTimeout(ctx, 8*time.Second)
+			rawSub, subExt, dlErr := e.jf.DownloadSubtitle(dlCtx, track.ItemID, track.MediaSourceID, subIdx, opt.Codec)
+			dlCancel()
+			if dlErr == nil {
+				jellyfinSubIdx = -1
+				if shifted, hasEvents := shiftSubtitleData(rawSub, subExt, startSec); hasEvents {
+					if tmpFile, tmpErr := os.CreateTemp("", "bw-sub-*."+subExt); tmpErr == nil {
+						tmpName := tmpFile.Name()
+						_, wErr := tmpFile.Write(shifted)
+						cErr := tmpFile.Close()
+						if wErr == nil && cErr == nil {
+							localSubPath = tmpName
+							defer os.Remove(tmpName)
+							subMode = "local"
+						} else {
+							_ = os.Remove(tmpName)
+							jellyfinSubIdx = subIdx
+							subMode = "jellyfin_fallback"
+						}
+					} else {
+						jellyfinSubIdx = subIdx
+						subMode = "jellyfin_fallback"
+					}
+				} else {
+					subMode = "local_empty"
+				}
+			} else {
+				log.Printf("[balburdia-watch] [stream] Aviso: falha ao baixar legenda local (%v); usando Jellyfin", dlErr)
+				jellyfinSubIdx = subIdx
+				subMode = "jellyfin_fallback"
+			}
+		} else {
+			subMode = "jellyfin"
+		}
+	}
+
 	playSessionID := newPlaySessionID()
 	deviceID := e.jf.DeviceID()
-	log.Printf("[balburdia-watch] [stream] Transmitindo %q (%s) q=%s fps=%d audio=%d sub=%d inicio=%s sala=%q session=%s",
-		track.Title, track.DurationLabel, quality, fps, audioIdx, subIdx, formatWatchDuration(startSec), voiceName, playSessionID)
+	log.Printf("[balburdia-watch] [stream] Transmitindo %q (%s) q=%s fps=%d audio=%d sub=%d sub_mode=%s inicio=%s sala=%q session=%s",
+		track.Title, track.DurationLabel, quality, fps, audioIdx, subIdx, subMode, formatWatchDuration(startSec), voiceName, playSessionID)
 
 	e.streamer.SetVolume(volumePercent)
 	if err := e.streamer.EnsureConnected(voiceID, voiceName); err != nil {
@@ -758,14 +810,41 @@ func (e *WatchEngine) runTrackLoop(
 		return
 	}
 
-	streamURL := BuildTranscodeStreamURL(baseURL, track.ItemID, track.MediaSourceID, quality, fps, audioIdx, subIdx, startSec, playSessionID, deviceID)
+	streamURL := BuildTranscodeStreamURL(baseURL, track.ItemID, track.MediaSourceID, quality, fps, audioIdx, jellyfinSubIdx, startSec, playSessionID, deviceID)
+	stoppedFirstSession := false
 	defer func() {
+		if stoppedFirstSession {
+			return
+		}
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer stopCancel()
 		e.jf.StopActiveEncoding(stopCtx, playSessionID)
 	}()
 
-	finishedNormally, playErr := e.streamer.StreamAV(
+	gotFirstFrame := false
+	onFirstFrame := func() {
+		gotFirstFrame = true
+		e.mu.Lock()
+		if e.playSeq == seq && !e.isPaused {
+			e.audioFlowing = true
+			e.elapsedSec = startSec
+			e.positionUpdatedAt = time.Now().UnixMilli()
+			e.statusNote = "Transmitindo: " + track.Title
+		}
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+	}
+	onProgress := func(curSec int) {
+		e.mu.Lock()
+		if e.playSeq == seq && !e.isPaused {
+			e.audioFlowing = true
+			e.elapsedSec = curSec
+			e.positionUpdatedAt = time.Now().UnixMilli()
+		}
+		e.mu.Unlock()
+	}
+
+	finishedNormally, playErr := e.streamer.StreamAVWithSubtitle(
 		ctx,
 		streamURL,
 		apiKey,
@@ -773,27 +852,39 @@ func (e *WatchEngine) runTrackLoop(
 		quality,
 		fps,
 		startSec,
-		func() {
-			e.mu.Lock()
-			if e.playSeq == seq && !e.isPaused {
-				e.audioFlowing = true
-				e.elapsedSec = startSec
-				e.positionUpdatedAt = time.Now().UnixMilli()
-				e.statusNote = "Transmitindo: " + track.Title
-			}
-			e.mu.Unlock()
-			_ = e.syncPlayerMessage()
-		},
-		func(curSec int) {
-			e.mu.Lock()
-			if e.playSeq == seq && !e.isPaused {
-				e.audioFlowing = true
-				e.elapsedSec = curSec
-				e.positionUpdatedAt = time.Now().UnixMilli()
-			}
-			e.mu.Unlock()
-		},
+		localSubPath,
+		onFirstFrame,
+		onProgress,
 	)
+
+	if localSubPath != "" && playErr != nil && !gotFirstFrame && ctx.Err() == nil {
+		log.Printf("[balburdia-watch] [stream] Aviso: legenda local falhou antes do primeiro quadro (%v); tentando fallback pelo Jellyfin", playErr)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		e.jf.StopActiveEncoding(stopCtx, playSessionID)
+		stopCancel()
+		stoppedFirstSession = true
+
+		fallbackSessionID := newPlaySessionID()
+		fallbackURL := BuildTranscodeStreamURL(baseURL, track.ItemID, track.MediaSourceID, quality, fps, audioIdx, subIdx, startSec, fallbackSessionID, deviceID)
+		defer func() {
+			fbCtx, fbCancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer fbCancel()
+			e.jf.StopActiveEncoding(fbCtx, fallbackSessionID)
+		}()
+
+		finishedNormally, playErr = e.streamer.StreamAVWithSubtitle(
+			ctx,
+			fallbackURL,
+			apiKey,
+			deviceID,
+			quality,
+			fps,
+			startSec,
+			"",
+			onFirstFrame,
+			onProgress,
+		)
+	}
 
 	if ctx.Err() != nil {
 		return

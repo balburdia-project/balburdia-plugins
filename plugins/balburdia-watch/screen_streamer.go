@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -149,15 +150,31 @@ func (ss *ScreenStreamer) SendScreenShareState(channelID string, sharing bool) {
 	})
 }
 
+func (ss *ScreenStreamer) isConnectionHealthyLocked(wsAlive bool) bool {
+	if !wsAlive || ss.screenTrackRemoved || ss.pubPC == nil || ss.videoTrack == nil || ss.audioTrack == nil {
+		return false
+	}
+	pcState := ss.pubPC.ConnectionState()
+	if pcState == webrtc.PeerConnectionStateClosed ||
+		pcState == webrtc.PeerConnectionStateFailed ||
+		pcState == webrtc.PeerConnectionStateDisconnected {
+		return false
+	}
+	iceState := ss.pubPC.ICEConnectionState()
+	if iceState == webrtc.ICEConnectionStateClosed ||
+		iceState == webrtc.ICEConnectionStateFailed ||
+		iceState == webrtc.ICEConnectionStateDisconnected {
+		return false
+	}
+	return true
+}
+
 func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
 	ss.mu.Lock()
-	alreadySame := ss.channelID == channelID &&
-		!ss.screenTrackRemoved &&
-		ss.pubPC != nil &&
-		ss.videoTrack != nil &&
-		ss.audioTrack != nil &&
-		ss.pubPC.ConnectionState() != webrtc.PeerConnectionStateClosed &&
-		ss.pubPC.ConnectionState() != webrtc.PeerConnectionStateFailed
+	ss.wsMu.Lock()
+	wsAlive := ss.wsConn != nil
+	ss.wsMu.Unlock()
+	alreadySame := ss.channelID == channelID && ss.isConnectionHealthyLocked(wsAlive)
 	ss.mu.Unlock()
 
 	if alreadySame {
@@ -447,6 +464,13 @@ func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
 }
 
 func (ss *ScreenStreamer) readWSLoop(conn *websocket.Conn, pubPC *webrtc.PeerConnection, expectedChanID string) {
+	defer func() {
+		ss.wsMu.Lock()
+		if ss.wsConn == conn {
+			ss.wsConn = nil
+		}
+		ss.wsMu.Unlock()
+	}()
 	for {
 		_, msgBytes, err := conn.ReadMessage()
 		if err != nil {
@@ -622,6 +646,9 @@ func (ss *ScreenStreamer) StartPauseLoopForEpoch(epoch int64) {
 				emitVideo := videoElapsed >= time.Second
 				audioSteps := 0
 				if at != nil {
+					if now.Sub(lastAudioWrite) > 200*time.Millisecond {
+						lastAudioWrite = now.Add(-100 * time.Millisecond)
+					}
 					audioSteps = int(now.Sub(lastAudioWrite) / (20 * time.Millisecond))
 					if audioSteps > 5 {
 						audioSteps = 5
@@ -1034,7 +1061,68 @@ func (c *avSyncClock) TargetAt(now time.Time, mediaPos time.Duration, isVideo bo
 	return c.base.Add(mediaPos)
 }
 
+var (
+	ffmpegSubFilterCacheMu sync.Mutex
+	ffmpegSubFilterCache   = map[string]bool{}
+)
+
+func ffmpegSupportsSubtitlesFilter(ffmpegPath string) bool {
+	if strings.TrimSpace(ffmpegPath) == "" {
+		return false
+	}
+	ffmpegSubFilterCacheMu.Lock()
+	if cached, ok := ffmpegSubFilterCache[ffmpegPath]; ok {
+		ffmpegSubFilterCacheMu.Unlock()
+		return cached
+	}
+	ffmpegSubFilterCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-filters").CombinedOutput()
+	supported := false
+	if err == nil || len(out) > 0 {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, " subtitles ") {
+				supported = true
+				break
+			}
+		}
+	}
+
+	ffmpegSubFilterCacheMu.Lock()
+	ffmpegSubFilterCache[ffmpegPath] = supported
+	ffmpegSubFilterCacheMu.Unlock()
+	return supported
+}
+
+func escapeFFmpegFilterPath(p string) string {
+	slashed := filepath.ToSlash(p)
+	var b strings.Builder
+	b.Grow(len(slashed) + 8)
+	b.WriteByte('\'')
+	for i := 0; i < len(slashed); i++ {
+		ch := slashed[i]
+		switch ch {
+		case ':':
+			b.WriteString(`\:`)
+		case '\'':
+			b.WriteString(`'\\\''`)
+		case '\\':
+			b.WriteString(`\\`)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
 func buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int) []string {
+	return buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, "")
+}
+
+func buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int, localSubtitlePath string) []string {
 	if fps != 30 {
 		fps = 24
 	}
@@ -1042,6 +1130,9 @@ func buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL string, maxH
 	bitrateStr := strconv.Itoa(videoBitrate)
 	bufSizeStr := strconv.Itoa(videoBitrate)
 	vf := fmt.Sprintf("scale=-2:'min(%d,ih)'", maxHeight)
+	if cleanSub := strings.TrimSpace(localSubtitlePath); cleanSub != "" {
+		vf = fmt.Sprintf("scale=-2:'min(%d,ih)',subtitles=filename=%s", maxHeight, escapeFFmpegFilterPath(cleanSub))
+	}
 	af := "aresample=async=1000:first_pts=0"
 
 	return []string{
@@ -1092,6 +1183,19 @@ func (ss *ScreenStreamer) StreamAV(
 	ctx context.Context,
 	streamURL, apiKey, deviceID, quality string,
 	fps, startSec int,
+	onFirstFrame func(),
+	onProgressSec func(sec int),
+) (finishedNormally bool, err error) {
+	return ss.StreamAVWithSubtitle(ctx, streamURL, apiKey, deviceID, quality, fps, startSec, "", onFirstFrame, onProgressSec)
+}
+
+// StreamAVWithSubtitle launches FFmpeg with an optional pre-shifted local subtitle file
+// rendered via libass so Jellyfin never has to burn in subtitles during a StartTimeTicks seek.
+func (ss *ScreenStreamer) StreamAVWithSubtitle(
+	ctx context.Context,
+	streamURL, apiKey, deviceID, quality string,
+	fps, startSec int,
+	localSubtitlePath string,
 	onFirstFrame func(),
 	onProgressSec func(sec int),
 ) (finishedNormally bool, err error) {
@@ -1271,7 +1375,7 @@ func (ss *ScreenStreamer) StreamAV(
 	}
 	defer closeProxy()
 
-	ingestArgs := buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps)
+	ingestArgs := buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, localSubtitlePath)
 
 	opusEncArgs := []string{
 		"-hide_banner",

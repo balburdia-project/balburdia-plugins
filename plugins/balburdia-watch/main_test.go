@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -448,6 +451,215 @@ func TestOpusSilenceFrameIsStereoAndKeepaliveClamped(t *testing.T) {
 	if got := clampKeepaliveDuration(1 * time.Second); got != 1*time.Second {
 		t.Fatalf("expected 1s duration unchanged, got %v", got)
 	}
+}
+
+func TestIsTextSubtitleCodec(t *testing.T) {
+	for _, tc := range []struct {
+		codec  string
+		isText bool
+		want   bool
+	}{
+		{"srt", false, true},
+		{"subrip", false, true},
+		{"ass", false, true},
+		{"ssa", false, true},
+		{"webvtt", false, true},
+		{"mov_text", false, true},
+		{"pgssub", false, false},
+		{"hdmv_pgs_subtitle", false, false},
+		{"dvdsub", false, false},
+		{"dvd_subtitle", false, false},
+		{"unknown", true, true},
+		{"unknown", false, false},
+	} {
+		if got := isTextSubtitleCodec(tc.codec, tc.isText); got != tc.want {
+			t.Fatalf("isTextSubtitleCodec(%q, %v) = %v, want %v", tc.codec, tc.isText, got, tc.want)
+		}
+	}
+}
+
+func TestShiftSubtitleDataSRT(t *testing.T) {
+	raw := "\xEF\xBB\xBF1\r\n00:00:05,000 --> 00:00:10,000\r\nPast line\r\n\r\n" +
+		"2\r\n00:01:28,500 --> 00:01:35,250 align:middle\r\nOverlap line\r\n\r\n" +
+		"3\r\n00:01:40,000 --> 00:01:45,500\r\nFuture line\r\n"
+
+	// Zero offset keeps all cues and strips BOM/CRLF.
+	zeroOut, ok := shiftSubtitleData([]byte(raw), "srt", 0)
+	if !ok || bytes.HasPrefix(zeroOut, []byte{0xEF, 0xBB, 0xBF}) || bytes.Contains(zeroOut, []byte("\r")) {
+		t.Fatalf("expected BOM/CRLF stripped with ok=true, got ok=%v", ok)
+	}
+	if !strings.Contains(string(zeroOut), "Past line") {
+		t.Fatalf("expected Past line preserved at offset 0")
+	}
+
+	// Shift by 90s: cue 1 dropped, cue 2 clamped to 00:00:00,000 --> 00:00:05,250 align:middle, cue 3 shifted to 00:00:10,000 --> 00:00:15,500.
+	shifted, ok := shiftSubtitleData([]byte(raw), "srt", 90)
+	if !ok {
+		t.Fatalf("expected hasEvents=true")
+	}
+	s := string(shifted)
+	if strings.Contains(s, "Past line") {
+		t.Fatalf("expected Past line dropped, got:\n%s", s)
+	}
+	if !strings.Contains(s, "1\n00:00:00,000 --> 00:00:05,250 align:middle\nOverlap line") {
+		t.Fatalf("unexpected overlap cue:\n%s", s)
+	}
+	if !strings.Contains(s, "2\n00:00:10,000 --> 00:00:15,500\nFuture line") {
+		t.Fatalf("unexpected future cue:\n%s", s)
+	}
+
+	// Shift past end returns hasEvents=false.
+	if out, has := shiftSubtitleData([]byte(raw), "srt", 500); has || out != nil {
+		t.Fatalf("expected hasEvents=false when shifted past end, got has=%v out=%q", has, string(out))
+	}
+}
+
+func TestShiftSubtitleDataASS(t *testing.T) {
+	raw := "[Script Info]\r\nTitle: Test\r\n\r\n" +
+		"[V4+ Styles]\r\nFormat: Name, Fontname\r\nStyle: Default,Arial\r\n\r\n" +
+		"[Events]\r\n" +
+		"Format: Layer, End, Start, Style, Text\r\n" +
+		"Dialogue: 0,0:00:10.00,0:00:05.00,Default,Past\r\n" +
+		"Dialogue: 0,0:01:32.50,0:01:28.00,Default,Overlap, with comma\r\n" +
+		"Dialogue: 0,0:01:45.75,0:01:40.25,Default,Future\r\n"
+
+	shifted, ok := shiftSubtitleData([]byte(raw), "ass", 90)
+	if !ok {
+		t.Fatalf("expected hasEvents=true for ASS")
+	}
+	s := string(shifted)
+	if !strings.Contains(s, "[Script Info]") || !strings.Contains(s, "[V4+ Styles]") {
+		t.Fatalf("expected headers preserved, got:\n%s", s)
+	}
+	if strings.Contains(s, "Past") {
+		t.Fatalf("expected Past dialogue dropped, got:\n%s", s)
+	}
+	if !strings.Contains(s, "Dialogue: 0,0:00:02.50,0:00:00.00,Default,Overlap, with comma") {
+		t.Fatalf("unexpected overlap ASS dialogue (custom Start/End order):\n%s", s)
+	}
+	if !strings.Contains(s, "Dialogue: 0,0:00:15.75,0:00:10.25,Default,Future") {
+		t.Fatalf("unexpected future ASS dialogue:\n%s", s)
+	}
+
+	if _, has := shiftSubtitleData([]byte(raw), "ass", 500); has {
+		t.Fatalf("expected hasEvents=false when ASS shifted past end")
+	}
+}
+
+func TestDownloadSubtitleAndCache(t *testing.T) {
+	hits := 0
+	var lastPath, lastAuth, lastEmby string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		lastPath = r.URL.Path
+		lastAuth = r.Header.Get("Authorization")
+		lastEmby = r.Header.Get("X-Emby-Token")
+		if strings.HasSuffix(r.URL.Path, ".ass") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("1\n00:00:01,000 --> 00:00:02,000\nOi\n"))
+	}))
+	defer srv.Close()
+
+	c := NewJellyfinClient()
+	c.Configure(srv.URL, "secret-sub-key", "")
+
+	// ASS fails with 404 -> falls back to SRT.
+	data, ext, err := c.DownloadSubtitle(context.Background(), "item1", "src1", 9, "ass")
+	if err != nil {
+		t.Fatalf("DownloadSubtitle failed: %v", err)
+	}
+	if ext != "srt" || !strings.Contains(string(data), "Oi") {
+		t.Fatalf("expected fallback srt with 'Oi', got ext=%q data=%q", ext, string(data))
+	}
+	if hits != 2 || lastPath != "/Videos/item1/src1/Subtitles/9/0/Stream.srt" {
+		t.Fatalf("expected 2 hits ending in .srt, got hits=%d path=%q", hits, lastPath)
+	}
+	if !strings.Contains(lastAuth, `Token="secret-sub-key"`) || lastEmby != "secret-sub-key" {
+		t.Fatalf("missing auth headers: auth=%q emby=%q", lastAuth, lastEmby)
+	}
+
+	// Second call hits cache with zero extra HTTP requests.
+	data2, ext2, err := c.DownloadSubtitle(context.Background(), "item1", "src1", 9, "ass")
+	if err != nil || ext2 != "srt" || string(data2) != string(data) {
+		t.Fatalf("cache call mismatch: err=%v ext=%q data=%q", err, ext2, string(data2))
+	}
+	if hits != 2 {
+		t.Fatalf("expected cache hit with hits staying 2, got %d", hits)
+	}
+}
+
+func TestBuildIngestFFmpegArgsWithSubtitle(t *testing.T) {
+	subPath := `C:\Users\Test User\Temp\bw-sub-1,2;[3].ass`
+	args := buildIngestFFmpegArgsWithSubtitle("http://127.0.0.1:9999/stream/abc", "tcp://127.0.0.1:10001", "tcp://127.0.0.1:10002", 1080, 4000000, 30, subPath)
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "setpts=PTS-STARTPTS") || strings.Contains(joined, "asetpts=PTS-STARTPTS") {
+		t.Fatalf("ingest args must not apply independent setpts/asetpts offsets: %s", joined)
+	}
+	wantVF := "scale=-2:'min(1080,ih)',subtitles=filename='C\\:/Users/Test User/Temp/bw-sub-1,2;[3].ass'"
+	found := false
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-vf" && args[i+1] == wantVF {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected -vf %q in args: %v", wantVF, args)
+	}
+}
+
+func TestFFmpegLocalSubtitleFilterSmoke(t *testing.T) {
+	ffmpegPath := findFFmpegBinary()
+	if ffmpegPath == "" || !ffmpegSupportsSubtitlesFilter(ffmpegPath) {
+		t.Skip("ffmpeg with libass subtitles filter not available")
+	}
+
+	tmpDir := t.TempDir()
+	srtPath := filepath.Join(tmpDir, "test sub,1.srt")
+	assPath := filepath.Join(tmpDir, "test sub,1.ass")
+
+	srtData := []byte("1\n00:00:00,000 --> 00:00:01,000\nSmoke SRT\n")
+	assData := []byte("[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Smoke ASS\n")
+
+	if err := os.WriteFile(srtPath, srtData, 0600); err != nil {
+		t.Fatalf("write srt: %v", err)
+	}
+	if err := os.WriteFile(assPath, assData, 0600); err != nil {
+		t.Fatalf("write ass: %v", err)
+	}
+
+	for _, p := range []string{srtPath, assPath} {
+		vf := fmt.Sprintf("scale=-2:'min(240,ih)',subtitles=filename=%s", escapeFFmpegFilterPath(p))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.1", "-vf", vf, "-f", "null", "-")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			t.Fatalf("ffmpeg smoke failed for %s (vf=%q): %v\n%s", p, vf, err, string(out))
+		}
+	}
+}
+
+func TestScreenStreamerConnectionHealthCheck(t *testing.T) {
+	ss := NewScreenStreamer("http://127.0.0.1:8080", "tok", "bot1", 80, nil)
+	ss.mu.Lock()
+	if ss.isConnectionHealthyLocked(false) {
+		ss.mu.Unlock()
+		t.Fatalf("expected unhealthy when wsAlive is false")
+	}
+	if ss.isConnectionHealthyLocked(true) {
+		ss.mu.Unlock()
+		t.Fatalf("expected unhealthy when pubPC/tracks are nil")
+	}
+	ss.screenTrackRemoved = true
+	if ss.isConnectionHealthyLocked(true) {
+		ss.mu.Unlock()
+		t.Fatalf("expected unhealthy when screenTrackRemoved is true")
+	}
+	ss.mu.Unlock()
 }
 
 

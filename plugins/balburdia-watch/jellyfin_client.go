@@ -42,6 +42,8 @@ type WatchStreamOption struct {
 	Index    int    `json:"index"`
 	Label    string `json:"label"`
 	Language string `json:"language,omitempty"`
+	Codec    string `json:"codec,omitempty"`
+	IsText   bool   `json:"is_text,omitempty"`
 }
 
 type WatchCatalogItem struct {
@@ -172,6 +174,9 @@ type JellyfinClient struct {
 	serverID     string
 	cachedUserID string
 	cachedForKey string
+	subCacheKey  string
+	subCacheExt  string
+	subCacheData []byte
 	httpClient   *http.Client
 }
 
@@ -236,6 +241,9 @@ func (c *JellyfinClient) Configure(baseURL, apiKey, username string) {
 	if c.baseURL != cleanBase || c.apiKey != cleanKey || c.username != cleanUser {
 		c.cachedUserID = ""
 		c.cachedForKey = ""
+		c.subCacheKey = ""
+		c.subCacheExt = ""
+		c.subCacheData = nil
 	}
 	c.baseURL = cleanBase
 	c.apiKey = cleanKey
@@ -718,12 +726,13 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 		MediaSources []struct {
 			ID           string `json:"Id"`
 			MediaStreams []struct {
-				Index        int    `json:"Index"`
-				Type         string `json:"Type"` // Audio | Subtitle | Video
-				Language     string `json:"Language"`
-				DisplayTitle string `json:"DisplayTitle"`
-				Title        string `json:"Title"`
-				Codec        string `json:"Codec"`
+				Index                int    `json:"Index"`
+				Type                 string `json:"Type"` // Audio | Subtitle | Video
+				Language             string `json:"Language"`
+				DisplayTitle         string `json:"DisplayTitle"`
+				Title                string `json:"Title"`
+				Codec                string `json:"Codec"`
+				IsTextSubtitleStream bool   `json:"IsTextSubtitleStream"`
 			} `json:"MediaStreams"`
 		} `json:"MediaSources"`
 	}
@@ -774,14 +783,17 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 				}
 				label = fmt.Sprintf("%s (%s)", lang, st.Codec)
 			}
+			codecLower := strings.ToLower(strings.TrimSpace(st.Codec))
 			opt := WatchStreamOption{
 				Index:    st.Index,
 				Label:    label,
 				Language: strings.ToLower(strings.TrimSpace(st.Language)),
+				Codec:    codecLower,
 			}
 			if strings.EqualFold(st.Type, "Audio") {
 				meta.AudioStreams = append(meta.AudioStreams, opt)
 			} else if strings.EqualFold(st.Type, "Subtitle") {
+				opt.IsText = isTextSubtitleCodec(codecLower, st.IsTextSubtitleStream)
 				meta.SubtitleStreams = append(meta.SubtitleStreams, opt)
 			}
 		}
@@ -850,5 +862,364 @@ func BuildTranscodeStreamURL(
 	}
 
 	return fmt.Sprintf("%s/Videos/%s/stream.mkv?%s", cleanBase, url.PathEscape(strings.TrimSpace(itemID)), q.Encode())
+}
+
+func isTextSubtitleCodec(codec string, isTextFlag bool) bool {
+	if isTextFlag {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "srt", "subrip", "ass", "ssa", "webvtt", "vtt", "mov_text", "text", "smi", "sami", "ttml", "dfxp", "tx3g":
+		return true
+	case "pgssub", "hdmv_pgs_subtitle", "dvdsub", "dvd_subtitle", "dvbsub", "dvb_subtitle", "xsub":
+		return false
+	default:
+		return false
+	}
+}
+
+func (c *JellyfinClient) fetchSubtitleExt(ctx context.Context, baseURL, apiKey, itemID, mediaSourceID string, subIdx int, ext string) ([]byte, error) {
+	fullURL := fmt.Sprintf(
+		"%s/Videos/%s/%s/Subtitles/%d/0/Stream.%s",
+		baseURL,
+		url.PathEscape(itemID),
+		url.PathEscape(mediaSourceID),
+		subIdx,
+		url.PathEscape(ext),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", buildJellyfinAuthHeader(apiKey, c.DeviceID()))
+	req.Header.Set("X-MediaBrowser-Token", apiKey)
+	req.Header.Set("X-Emby-Token", apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("Jellyfin subtitle HTTP %d", resp.StatusCode)
+	}
+	const maxSubtitleBytes = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > maxSubtitleBytes {
+		return nil, fmt.Errorf("tamanho de legenda invalido")
+	}
+	return data, nil
+}
+
+// DownloadSubtitle fetches a text subtitle track from Jellyfin with a 1-entry cache
+// so repeated pauses and seeks never re-download or trigger Jellyfin's slow burn-in seek.
+func (c *JellyfinClient) DownloadSubtitle(ctx context.Context, itemID, mediaSourceID string, subIdx int, codec string) ([]byte, string, error) {
+	cleanItem := strings.TrimSpace(itemID)
+	if !isValidJellyfinItemID(cleanItem) {
+		return nil, "", fmt.Errorf("item_id invalido")
+	}
+	if subIdx < 0 {
+		return nil, "", fmt.Errorf("indice de legenda invalido")
+	}
+	cleanSource := strings.TrimSpace(mediaSourceID)
+	if cleanSource == "" {
+		cleanSource = cleanItem
+	}
+	cleanCodec := strings.ToLower(strings.TrimSpace(codec))
+	cacheKey := fmt.Sprintf("%s|%s|%d|%s", cleanItem, cleanSource, subIdx, cleanCodec)
+
+	c.mu.Lock()
+	if c.subCacheKey == cacheKey && len(c.subCacheData) > 0 && c.subCacheExt != "" {
+		cached := make([]byte, len(c.subCacheData))
+		copy(cached, c.subCacheData)
+		ext := c.subCacheExt
+		c.mu.Unlock()
+		return cached, ext, nil
+	}
+	c.mu.Unlock()
+
+	baseURL, apiKey, _ := c.SnapshotAuth()
+	if baseURL == "" || apiKey == "" {
+		return nil, "", fmt.Errorf("Jellyfin nao configurado")
+	}
+
+	preferredExt := "srt"
+	if cleanCodec == "ass" || cleanCodec == "ssa" {
+		preferredExt = "ass"
+	}
+
+	data, err := c.fetchSubtitleExt(ctx, baseURL, apiKey, cleanItem, cleanSource, subIdx, preferredExt)
+	usedExt := preferredExt
+	if err != nil && preferredExt == "ass" {
+		data, err = c.fetchSubtitleExt(ctx, baseURL, apiKey, cleanItem, cleanSource, subIdx, "srt")
+		usedExt = "srt"
+	}
+	if err != nil {
+		return nil, "", err
+	}
+
+	stored := make([]byte, len(data))
+	copy(stored, data)
+	c.mu.Lock()
+	c.subCacheKey = cacheKey
+	c.subCacheExt = usedExt
+	c.subCacheData = stored
+	c.mu.Unlock()
+
+	return data, usedExt, nil
+}
+
+// shiftSubtitleData normalizes BOM/newlines and shifts subtitle timestamps backward by startSec
+// so local FFmpeg libass burn-in stays synchronized when Jellyfin seeks with StartTimeTicks > 0.
+func shiftSubtitleData(data []byte, ext string, startSec int) ([]byte, bool) {
+	if len(data) == 0 {
+		return nil, false
+	}
+	data = stripUTF8BOM(data)
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if strings.TrimSpace(text) == "" {
+		return nil, false
+	}
+	if startSec <= 0 {
+		return []byte(text), true
+	}
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case "ass", "ssa":
+		return shiftASSSubtitles(text, startSec)
+	default:
+		return shiftSRTSubtitles(text, startSec)
+	}
+}
+
+func stripUTF8BOM(data []byte) []byte {
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		return data[3:]
+	}
+	return data
+}
+
+func parseASSTimestampCs(s string) (int64, bool) {
+	trimmed := strings.TrimSpace(s)
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	h, err1 := strconv.ParseInt(parts[0], 10, 64)
+	m, err2 := strconv.ParseInt(parts[1], 10, 64)
+	secParts := strings.SplitN(parts[2], ".", 2)
+	if err1 != nil || err2 != nil || len(secParts) != 2 {
+		return 0, false
+	}
+	sec, err3 := strconv.ParseInt(secParts[0], 10, 64)
+	csStr := secParts[1]
+	if len(csStr) > 2 {
+		csStr = csStr[:2]
+	} else if len(csStr) == 1 {
+		csStr += "0"
+	}
+	cs, err4 := strconv.ParseInt(csStr, 10, 64)
+	if err3 != nil || err4 != nil {
+		return 0, false
+	}
+	return ((h*60+m)*60+sec)*100 + cs, true
+}
+
+func formatASSTimestampCs(cs int64) string {
+	if cs < 0 {
+		cs = 0
+	}
+	h := cs / 360000
+	rem := cs % 360000
+	m := rem / 6000
+	rem %= 6000
+	s := rem / 100
+	c := rem % 100
+	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, c)
+}
+
+func shiftASSSubtitles(text string, startSec int) ([]byte, bool) {
+	offsetCs := int64(startSec) * 100
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	inEvents := false
+	startCol := 1
+	endCol := 2
+	kept := 0
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inEvents = strings.EqualFold(trimmed, "[Events]")
+			out = append(out, line)
+			continue
+		}
+		if inEvents {
+			if strings.HasPrefix(trimmed, "Format:") {
+				fields := strings.Split(strings.TrimPrefix(trimmed, "Format:"), ",")
+				foundStart, foundEnd := -1, -1
+				for i, f := range fields {
+					name := strings.ToLower(strings.TrimSpace(f))
+					if name == "start" {
+						foundStart = i
+					} else if name == "end" {
+						foundEnd = i
+					}
+				}
+				if foundStart >= 0 && foundEnd >= 0 {
+					startCol = foundStart
+					endCol = foundEnd
+				}
+				out = append(out, line)
+				continue
+			}
+			if strings.HasPrefix(trimmed, "Dialogue:") {
+				prefixLen := strings.Index(line, ":") + 1
+				rawPrefix := line[:prefixLen]
+				rest := line[prefixLen:]
+				leadSpace := ""
+				if strings.HasPrefix(rest, " ") {
+					leadSpace = " "
+					rest = rest[1:]
+				}
+				maxCol := max(startCol, endCol)
+				parts := strings.SplitN(rest, ",", maxCol+2)
+				if len(parts) > maxCol {
+					startCs, ok1 := parseASSTimestampCs(parts[startCol])
+					endCs, ok2 := parseASSTimestampCs(parts[endCol])
+					if ok1 && ok2 {
+						newStart := startCs - offsetCs
+						newEnd := endCs - offsetCs
+						if newEnd <= 0 {
+							continue
+						}
+						if newStart < 0 {
+							newStart = 0
+						}
+						parts[startCol] = formatASSTimestampCs(newStart)
+						parts[endCol] = formatASSTimestampCs(newEnd)
+						kept++
+						out = append(out, rawPrefix+leadSpace+strings.Join(parts, ","))
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, line)
+	}
+
+	if kept == 0 {
+		return nil, false
+	}
+	return []byte(strings.Join(out, "\n")), true
+}
+
+func parseSRTTimestampMs(s string) (int64, bool) {
+	trimmed := strings.TrimSpace(s)
+	normalized := strings.Replace(trimmed, ".", ",", 1)
+	parts := strings.Split(normalized, ":")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	h, err1 := strconv.ParseInt(parts[0], 10, 64)
+	m, err2 := strconv.ParseInt(parts[1], 10, 64)
+	secParts := strings.SplitN(parts[2], ",", 2)
+	if err1 != nil || err2 != nil || len(secParts) != 2 {
+		return 0, false
+	}
+	sec, err3 := strconv.ParseInt(secParts[0], 10, 64)
+	msStr := secParts[1]
+	for len(msStr) < 3 {
+		msStr += "0"
+	}
+	if len(msStr) > 3 {
+		msStr = msStr[:3]
+	}
+	ms, err4 := strconv.ParseInt(msStr, 10, 64)
+	if err3 != nil || err4 != nil {
+		return 0, false
+	}
+	return ((h*60+m)*60+sec)*1000 + ms, true
+}
+
+func formatSRTTimestampMs(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	h := ms / 3600000
+	rem := ms % 3600000
+	m := rem / 60000
+	rem %= 60000
+	s := rem / 1000
+	milli := rem % 1000
+	return fmt.Sprintf("%02d:%02d:%02d,%03d", h, m, s, milli)
+}
+
+func shiftSRTSubtitles(text string, startSec int) ([]byte, bool) {
+	offsetMs := int64(startSec) * 1000
+	blocks := strings.Split(text, "\n\n")
+	var out []string
+	cueNum := 0
+
+	for _, block := range blocks {
+		trimmedBlock := strings.TrimSpace(block)
+		if trimmedBlock == "" {
+			continue
+		}
+		lines := strings.Split(trimmedBlock, "\n")
+		timingIdx := -1
+		for i, l := range lines {
+			if strings.Contains(l, "-->") {
+				timingIdx = i
+				break
+			}
+		}
+		if timingIdx < 0 {
+			continue
+		}
+		sides := strings.SplitN(lines[timingIdx], "-->", 2)
+		if len(sides) != 2 {
+			continue
+		}
+		startMs, ok1 := parseSRTTimestampMs(sides[0])
+		endFields := strings.Fields(strings.TrimSpace(sides[1]))
+		if !ok1 || len(endFields) == 0 {
+			continue
+		}
+		endMs, ok2 := parseSRTTimestampMs(endFields[0])
+		if !ok2 {
+			continue
+		}
+		newStart := startMs - offsetMs
+		newEnd := endMs - offsetMs
+		if newEnd <= 0 {
+			continue
+		}
+		if newStart < 0 {
+			newStart = 0
+		}
+
+		trailing := ""
+		if len(endFields) > 1 {
+			trailing = " " + strings.Join(endFields[1:], " ")
+		}
+		cueNum++
+		rebuilt := make([]string, 0, len(lines)+1)
+		rebuilt = append(rebuilt, strconv.Itoa(cueNum))
+		rebuilt = append(rebuilt, fmt.Sprintf("%s --> %s%s", formatSRTTimestampMs(newStart), formatSRTTimestampMs(newEnd), trailing))
+		if timingIdx+1 < len(lines) {
+			rebuilt = append(rebuilt, lines[timingIdx+1:]...)
+		}
+		out = append(out, strings.Join(rebuilt, "\n"))
+	}
+
+	if cueNum == 0 {
+		return nil, false
+	}
+	return []byte(strings.Join(out, "\n\n") + "\n"), true
 }
 
