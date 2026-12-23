@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.12"
+const pluginVersion = "0.1.13"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`

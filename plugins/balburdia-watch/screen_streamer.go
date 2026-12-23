@@ -57,14 +57,217 @@ type ScreenStreamer struct {
 	pauseCancel        context.CancelFunc
 	pauseDone          chan struct{}
 
+	rtpMu       sync.Mutex
+	videoRTPDur time.Duration
+	audioRTPDur time.Duration
+
 	pauseGen              atomic.Int64
 	lastPLISent           atomic.Int64
 	volumePercent         atomic.Int32
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
 }
 
+type sampleWriter interface {
+	WriteSample(media.Sample) error
+}
+
+const (
+	opusFrameDuration           = 20 * time.Millisecond
+	seekVideoKeepaliveInterval  = 100 * time.Millisecond
+	pauseVideoKeepaliveInterval = 200 * time.Millisecond
+)
+
 // 3-byte 20ms stereo Opus DTX silence frame matches libopus -ac 2 and keeps browser WebRTC jitter buffers alive during seeks/pause.
 var opusSilenceFrame = []byte{0xFC, 0xFF, 0xFE}
+
+func (ss *ScreenStreamer) resetRTPClocks() {
+	ss.rtpMu.Lock()
+	ss.videoRTPDur = 0
+	ss.audioRTPDur = 0
+	ss.rtpMu.Unlock()
+}
+
+func (ss *ScreenStreamer) rtpClockSnapshot() (videoDur, audioDur time.Duration) {
+	ss.rtpMu.Lock()
+	videoDur = ss.videoRTPDur
+	audioDur = ss.audioRTPDur
+	ss.rtpMu.Unlock()
+	return videoDur, audioDur
+}
+
+func (ss *ScreenStreamer) writeVideoSample(vt sampleWriter, data []byte, dur time.Duration) error {
+	if vt == nil {
+		return nil
+	}
+	err := vt.WriteSample(media.Sample{Data: data, Duration: dur})
+	if err == nil && dur > 0 {
+		ss.rtpMu.Lock()
+		ss.videoRTPDur += dur
+		ss.rtpMu.Unlock()
+	}
+	return err
+}
+
+func (ss *ScreenStreamer) writeAudioSample(at sampleWriter, data []byte, dur time.Duration) error {
+	if at == nil {
+		return nil
+	}
+	err := at.WriteSample(media.Sample{Data: data, Duration: dur})
+	if err == nil && dur > 0 {
+		ss.rtpMu.Lock()
+		ss.audioRTPDur += dur
+		ss.rtpMu.Unlock()
+	}
+	return err
+}
+
+func (ss *ScreenStreamer) runSyncedKeepaliveLoop(
+	ctx context.Context,
+	vt, at sampleWriter,
+	idr []byte,
+	videoInterval time.Duration,
+	wallBase *time.Time,
+	checkActive func() bool,
+	withStreamLock bool,
+) {
+	if videoInterval <= 0 {
+		videoInterval = seekVideoKeepaliveInterval
+	}
+	vDur, aDur := ss.rtpClockSnapshot()
+	anchorDur := max(vDur, aDur)
+	*wallBase = time.Now().Add(-anchorDur)
+
+	lastTick := time.Now()
+	emitStep := func(now time.Time) bool {
+		if gap := now.Sub(lastTick); gap > 250*time.Millisecond {
+			*wallBase = wallBase.Add(gap - opusFrameDuration)
+		}
+		lastTick = now
+		targetDur := now.Sub(*wallBase)
+		vCur, aCur := ss.rtpClockSnapshot()
+		needVideo := vt != nil && len(idr) > 0 && vCur <= targetDur
+		audioSteps := 0
+		if at != nil && aCur+opusFrameDuration <= targetDur {
+			audioSteps = int((targetDur - aCur) / opusFrameDuration)
+			if audioSteps > 5 {
+				audioSteps = 5
+			}
+		}
+		if !needVideo && audioSteps == 0 {
+			return true
+		}
+		if withStreamLock {
+			ss.streamMu.Lock()
+			defer ss.streamMu.Unlock()
+		}
+		if ctx.Err() != nil || (checkActive != nil && !checkActive()) {
+			return false
+		}
+		if needVideo {
+			if err := ss.writeVideoSample(vt, idr, videoInterval); err != nil {
+				return false
+			}
+		}
+		if audioSteps > 0 {
+			for i := 0; i < audioSteps; i++ {
+				if err := ss.writeAudioSample(at, opusSilenceFrame, opusFrameDuration); err != nil {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	if !emitStep(time.Now()) {
+		return
+	}
+	ticker := time.NewTicker(opusFrameDuration)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if checkActive != nil && !checkActive() {
+				return
+			}
+			if !emitStep(now) {
+				return
+			}
+		}
+	}
+}
+
+func (ss *ScreenStreamer) startSeekKeepalive(
+	parentCtx context.Context,
+	vt, at sampleWriter,
+	cachedIDR []byte,
+) (*time.Time, func()) {
+	wallBase := new(time.Time)
+	if len(cachedIDR) == 0 {
+		return wallBase, func() {}
+	}
+	idr := make([]byte, len(cachedIDR))
+	copy(idr, cachedIDR)
+	kCtx, kCancel := context.WithCancel(parentCtx)
+	kDone := make(chan struct{})
+	go func() {
+		defer close(kDone)
+		ss.runSyncedKeepaliveLoop(kCtx, vt, at, idr, seekVideoKeepaliveInterval, wallBase, nil, false)
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			kCancel()
+			<-kDone
+		})
+	}
+	return wallBase, stop
+}
+
+func (ss *ScreenStreamer) reconcileRTPClocks(
+	ctx context.Context,
+	vt, at sampleWriter,
+	fallbackIDR []byte,
+	wallBase time.Time,
+) {
+	vDur, aDur := ss.rtpClockSnapshot()
+	if vDur > aDur {
+		for at != nil && vDur-aDur >= opusFrameDuration && ctx.Err() == nil {
+			if !wallBase.IsZero() {
+				target := wallBase.Add(aDur + opusFrameDuration)
+				if wait := time.Until(target); wait > 0 && wait <= 250*time.Millisecond {
+					if !sleepUntilCtx(ctx, target) {
+						return
+					}
+				}
+			}
+			if err := ss.writeAudioSample(at, opusSilenceFrame, opusFrameDuration); err != nil {
+				break
+			}
+			_, aDur = ss.rtpClockSnapshot()
+		}
+		if !wallBase.IsZero() && ctx.Err() == nil {
+			target := wallBase.Add(vDur)
+			if wait := time.Until(target); wait > 0 && wait <= 100*time.Millisecond {
+				_ = sleepUntilCtx(ctx, target)
+			}
+		}
+		return
+	}
+	if aDur > vDur && vt != nil && len(fallbackIDR) > 0 {
+		for aDur-vDur >= opusFrameDuration && ctx.Err() == nil {
+			step := aDur - vDur
+			if step > seekVideoKeepaliveInterval {
+				step = seekVideoKeepaliveInterval
+			}
+			if err := ss.writeVideoSample(vt, fallbackIDR, step); err != nil {
+				break
+			}
+			vDur, _ = ss.rtpClockSnapshot()
+		}
+	}
+}
 
 func clampKeepaliveDuration(d time.Duration) time.Duration {
 	if d < 33*time.Millisecond {
@@ -309,7 +512,7 @@ func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
 				continue
 			}
 			if ss.streamMu.TryLock() {
-				_ = vt.WriteSample(media.Sample{Data: idr, Duration: time.Second / 30})
+				_ = ss.writeVideoSample(vt, idr, 0)
 				ss.streamMu.Unlock()
 			}
 		}
@@ -325,6 +528,7 @@ func (ss *ScreenStreamer) EnsureConnected(channelID, channelName string) error {
 	ss.pubPC = pubPC
 	ss.videoTrack = videoTrack
 	ss.audioTrack = audioTrack
+	ss.resetRTPClocks()
 	ss.channelID = channelID
 	ss.channelName = channelName
 	ss.answerCh = answerCh
@@ -621,72 +825,17 @@ func (ss *ScreenStreamer) StartPauseLoopForEpoch(epoch int64) {
 
 	go func() {
 		defer close(pDone)
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer ticker.Stop()
-
-		// Emit one immediate keyframe when entering pause without advancing video RTP clock by +1s.
-		ss.streamMu.Lock()
-		if pCtx.Err() == nil && ss.pauseGen.Load() == epoch {
-			_ = vt.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond})
-		}
-		ss.streamMu.Unlock()
-
-		lastVideoWrite := time.Now()
-		lastAudioWrite := time.Now()
-		for {
-			select {
-			case <-pCtx.Done():
-				return
-			case <-ticker.C:
-				if ss.pauseGen.Load() != epoch {
-					return
-				}
-				now := time.Now()
-				videoElapsed := now.Sub(lastVideoWrite)
-				emitVideo := videoElapsed >= time.Second
-				audioSteps := 0
-				if at != nil {
-					if now.Sub(lastAudioWrite) > 200*time.Millisecond {
-						lastAudioWrite = now.Add(-100 * time.Millisecond)
-					}
-					audioSteps = int(now.Sub(lastAudioWrite) / (20 * time.Millisecond))
-					if audioSteps > 5 {
-						audioSteps = 5
-					}
-				}
-				if !emitVideo && audioSteps == 0 {
-					continue
-				}
-				ss.streamMu.Lock()
-				if pCtx.Err() != nil || ss.pauseGen.Load() != epoch {
-					ss.streamMu.Unlock()
-					return
-				}
-				var wErr error
-				if emitVideo {
-					wErr = vt.WriteSample(media.Sample{
-						Data:     idr,
-						Duration: clampKeepaliveDuration(videoElapsed),
-					})
-					if wErr == nil {
-						lastVideoWrite = now
-					}
-				}
-				if wErr == nil && at != nil && audioSteps > 0 {
-					for i := 0; i < audioSteps; i++ {
-						wErr = at.WriteSample(media.Sample{Data: opusSilenceFrame, Duration: 20 * time.Millisecond})
-						if wErr != nil {
-							break
-						}
-						lastAudioWrite = lastAudioWrite.Add(20 * time.Millisecond)
-					}
-				}
-				ss.streamMu.Unlock()
-				if wErr != nil {
-					return
-				}
-			}
-		}
+		var wallBase time.Time
+		ss.runSyncedKeepaliveLoop(
+			pCtx,
+			vt,
+			at,
+			idr,
+			pauseVideoKeepaliveInterval,
+			&wallBase,
+			func() bool { return ss.pauseGen.Load() == epoch },
+			true,
+		)
 	}()
 }
 
@@ -701,6 +850,7 @@ func (ss *ScreenStreamer) Disconnect() {
 	ss.pubPC = nil
 	ss.videoTrack = nil
 	ss.audioTrack = nil
+	ss.resetRTPClocks()
 	ss.answerCh = nil
 	ss.remoteDescReady = false
 	ss.pendingIce = nil
@@ -1224,99 +1374,10 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 		return false, fmt.Errorf("tracks WebRTC de tela nao inicializadas")
 	}
 
-	// Keep WebRTC RTP audio clocks alive with 20ms Opus silence while Jellyfin seeks/opens the stream.
-	seekSilenceCtx, seekSilenceCancel := context.WithCancel(streamCtx)
-	seekSilenceDone := make(chan struct{})
-	var stopSeekSilenceOnce sync.Once
-	stopSeekSilence := func() {
-		stopSeekSilenceOnce.Do(func() {
-			seekSilenceCancel()
-			<-seekSilenceDone
-		})
-	}
-	defer stopSeekSilence()
-
-	go func() {
-		defer close(seekSilenceDone)
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer ticker.Stop()
-		lastAudioWrite := time.Now()
-		for {
-			select {
-			case <-seekSilenceCtx.Done():
-				return
-			case <-ticker.C:
-				if seekSilenceCtx.Err() != nil {
-					return
-				}
-				now := time.Now()
-				audioSteps := int(now.Sub(lastAudioWrite) / (20 * time.Millisecond))
-				if audioSteps <= 0 {
-					audioSteps = 1
-				} else if audioSteps > 5 {
-					audioSteps = 5
-				}
-				for i := 0; i < audioSteps; i++ {
-					if wErr := audioTrack.WriteSample(media.Sample{
-						Data:     opusSilenceFrame,
-						Duration: 20 * time.Millisecond,
-					}); wErr != nil {
-						return
-					}
-					lastAudioWrite = lastAudioWrite.Add(20 * time.Millisecond)
-				}
-			}
-		}
-	}()
-
-	// Keep the last video keyframe refreshed while FFmpeg opens/rebases a slow seek stream.
-	seekVideoCtx, seekVideoCancel := context.WithCancel(streamCtx)
-	seekVideoDone := make(chan struct{})
-	var stopSeekVideoOnce sync.Once
-	stopSeekVideoKeepalive := func() {
-		stopSeekVideoOnce.Do(func() {
-			seekVideoCancel()
-			<-seekVideoDone
-		})
-	}
-	defer stopSeekVideoKeepalive()
-
-	if len(cachedIDR) > 0 {
-		go func(idr []byte) {
-			defer close(seekVideoDone)
-			select {
-			case <-seekVideoCtx.Done():
-				return
-			case <-time.After(250 * time.Millisecond):
-			}
-			if wErr := videoTrack.WriteSample(media.Sample{Data: idr, Duration: 33 * time.Millisecond}); wErr != nil {
-				return
-			}
-			lastVideoWrite := time.Now()
-			ticker := time.NewTicker(1 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-seekVideoCtx.Done():
-					return
-				case <-ticker.C:
-					if seekVideoCtx.Err() != nil {
-						return
-					}
-					now := time.Now()
-					if wErr := videoTrack.WriteSample(media.Sample{
-						Data:     idr,
-						Duration: clampKeepaliveDuration(now.Sub(lastVideoWrite)),
-					}); wErr != nil {
-						return
-					}
-					lastVideoWrite = now
-				}
-			}
-		}(cachedIDR)
-	} else {
-		close(seekVideoDone)
-	}
+	// Keep both WebRTC RTP clocks locked together while Jellyfin seeks/opens a stream.
+	// Skip keepalive on brand new connections without a cached IDR so audio never runs ahead of video.
+	keepaliveWallBase, stopSeekKeepalive := ss.startSeekKeepalive(streamCtx, videoTrack, audioTrack, cachedIDR)
+	defer stopSeekKeepalive()
 
 	ffmpegPath := findFFmpegBinary()
 	if ffmpegPath == "" {
@@ -1532,8 +1593,14 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 	var clockOnce sync.Once
 	syncClock := newAVSyncClock(audioConn != nil)
 	var baseClock time.Time
-	setBaseClock := func() time.Time {
+	setBaseClock := func(fallbackIDR []byte) time.Time {
 		clockOnce.Do(func() {
+			stopSeekKeepalive()
+			bridgeIDR := cachedIDR
+			if len(bridgeIDR) == 0 {
+				bridgeIDR = fallbackIDR
+			}
+			ss.reconcileRTPClocks(streamCtx, videoTrack, audioTrack, bridgeIDR, *keepaliveWallBase)
 			baseClock = syncClock.StartAt(time.Now())
 			close(clockReadyCh)
 		})
@@ -1596,6 +1663,7 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 			}
 			var lastGranule uint64
 			var audioMediaPos time.Duration
+			audioClockWaited := false
 			audioClockStarted := false
 			for {
 				if streamCtx.Err() != nil {
@@ -1621,34 +1689,49 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 				}
 
 				if !audioClockStarted {
-					audioReadyOnce.Do(func() { close(audioReadyCh) })
-					select {
-					case <-clockReadyCh:
-					case <-time.After(4 * time.Second):
-						setBaseClock()
-						log.Printf("[balburdia-watch] [stream] Aviso: audio iniciou antes do primeiro quadro de video (aguardando video)")
-						wg.Add(1)
-						go func() {
-							defer wg.Done()
-							select {
-							case <-videoReadyCh:
-							case <-streamCtx.Done():
-							case <-time.After(10 * time.Second):
-								if streamCtx.Err() == nil {
-									errDetail := strings.TrimSpace(ingestStderr.String())
-									if errDetail != "" {
-										log.Printf("[balburdia-watch] [stream] Aviso: video sem primeiro quadro 10s apos audio (%s)", errDetail)
-									} else {
-										log.Printf("[balburdia-watch] [stream] Aviso: video sem primeiro quadro 10s apos audio")
+					if !audioClockWaited {
+						audioClockWaited = true
+						audioReadyOnce.Do(func() { close(audioReadyCh) })
+						select {
+						case <-clockReadyCh:
+						case <-time.After(5 * time.Second):
+							setBaseClock(nil)
+							log.Printf("[balburdia-watch] [stream] Aviso: audio iniciou antes do primeiro quadro de video (aguardando video)")
+							wg.Add(1)
+							go func() {
+								defer wg.Done()
+								select {
+								case <-videoReadyCh:
+								case <-streamCtx.Done():
+								case <-time.After(10 * time.Second):
+									if streamCtx.Err() == nil {
+										errDetail := strings.TrimSpace(ingestStderr.String())
+										if errDetail != "" {
+											log.Printf("[balburdia-watch] [stream] Aviso: video sem primeiro quadro 10s apos audio (%s)", errDetail)
+										} else {
+											log.Printf("[balburdia-watch] [stream] Aviso: video sem primeiro quadro 10s apos audio")
+										}
 									}
 								}
-							}
-						}()
-					case <-streamCtx.Done():
-						return
+							}()
+						case <-streamCtx.Done():
+							return
+						}
 					}
-					stopSeekSilence()
-					_ = syncClock.TargetAt(time.Now(), 0, false)
+					if lateBy := time.Since(baseClock); lateBy > 40*time.Millisecond && audioMediaPos+sampleDur <= lateBy {
+						silenceSteps := int(sampleDur / opusFrameDuration)
+						if silenceSteps < 1 {
+							silenceSteps = 1
+						}
+						for i := 0; i < silenceSteps; i++ {
+							if wErr := ss.writeAudioSample(audioTrack, opusSilenceFrame, opusFrameDuration); wErr != nil {
+								return
+							}
+						}
+						audioMediaPos += time.Duration(silenceSteps) * opusFrameDuration
+						continue
+					}
+					_ = syncClock.TargetAt(time.Now(), audioMediaPos, false)
 					audioClockStarted = true
 				} else {
 					target := syncClock.TargetAt(time.Now(), audioMediaPos, false)
@@ -1657,17 +1740,13 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 					}
 				}
 
-				if wErr := audioTrack.WriteSample(media.Sample{
-					Data:     pageData,
-					Duration: sampleDur,
-				}); wErr != nil {
+				if wErr := ss.writeAudioSample(audioTrack, pageData, sampleDur); wErr != nil {
 					return
 				}
 				audioMediaPos += sampleDur
 			}
 		}()
 	} else {
-		stopSeekSilence()
 		syncClock.DisableAudio()
 		audioReadyOnce.Do(func() { close(audioReadyCh) })
 		_ = opusStdin.Close()
@@ -1695,15 +1774,14 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 			if audioConn != nil {
 				select {
 				case <-audioReadyCh:
-				case <-time.After(2500 * time.Millisecond):
+				case <-time.After(5 * time.Second):
 				case <-streamCtx.Done():
 					return streamCtx.Err()
 				}
 			}
-			setBaseClock()
+			setBaseClock(au)
 			_ = syncClock.TargetAt(time.Now(), 0, true)
 			videoClockStarted = true
-			stopSeekVideoKeepalive()
 		} else {
 			target := syncClock.TargetAt(time.Now(), videoMediaPos, true)
 			if !sleepUntilCtx(streamCtx, target) {
@@ -1711,10 +1789,7 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 			}
 		}
 
-		if wErr := videoTrack.WriteSample(media.Sample{
-			Data:     au,
-			Duration: frameDur,
-		}); wErr != nil {
+		if wErr := ss.writeVideoSample(videoTrack, au, frameDur); wErr != nil {
 			return wErr
 		}
 		markFirstFrame()

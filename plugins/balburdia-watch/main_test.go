@@ -12,8 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/pion/webrtc/v4/pkg/media"
 )
 
 func TestValidateJellyfinBaseURL(t *testing.T) {
@@ -660,6 +663,168 @@ func TestScreenStreamerConnectionHealthCheck(t *testing.T) {
 		t.Fatalf("expected unhealthy when screenTrackRemoved is true")
 	}
 	ss.mu.Unlock()
+}
+
+type fakeSampleWriter struct {
+	mu      sync.Mutex
+	samples []media.Sample
+}
+
+func (f *fakeSampleWriter) WriteSample(s media.Sample) error {
+	f.mu.Lock()
+	f.samples = append(f.samples, s)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeSampleWriter) snapshot() []media.Sample {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]media.Sample, len(f.samples))
+	copy(out, f.samples)
+	return out
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func TestRTPClockReconcileAcrossMultipleSeeks(t *testing.T) {
+	ss := NewScreenStreamer("http://127.0.0.1:8080", "tok", "bot1", 80, nil)
+	vt := &fakeSampleWriter{}
+	at := &fakeSampleWriter{}
+	idr := []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88}
+	frameDur := time.Second / 30
+
+	// Initial playback burst before first seek.
+	for i := 0; i < 6; i++ {
+		if err := ss.writeVideoSample(vt, idr, frameDur); err != nil {
+			t.Fatalf("initial video write failed: %v", err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if err := ss.writeAudioSample(at, opusSilenceFrame, opusFrameDuration); err != nil {
+			t.Fatalf("initial audio write failed: %v", err)
+		}
+	}
+
+	// Simulate PLI retransmit (Duration: 0) and confirm zero drift.
+	vBeforePLI, _ := ss.rtpClockSnapshot()
+	if err := ss.writeVideoSample(vt, idr, 0); err != nil {
+		t.Fatalf("PLI write failed: %v", err)
+	}
+	vAfterPLI, _ := ss.rtpClockSnapshot()
+	if vAfterPLI != vBeforePLI {
+		t.Fatalf("PLI retransmit must not advance videoRTPDur: before=%v after=%v", vBeforePLI, vAfterPLI)
+	}
+
+	// Simulate 5 consecutive seeks of varying durations.
+	seekDurations := []time.Duration{
+		140 * time.Millisecond,
+		530 * time.Millisecond,
+		980 * time.Millisecond,
+		260 * time.Millisecond,
+		410 * time.Millisecond,
+	}
+	for idx, wait := range seekDurations {
+		ctx, cancel := context.WithCancel(context.Background())
+		_, stop := ss.startSeekKeepalive(ctx, vt, at, idr)
+		time.Sleep(wait)
+		stop()
+		cancel()
+
+		ss.reconcileRTPClocks(context.Background(), vt, at, idr, time.Time{})
+		vDur, aDur := ss.rtpClockSnapshot()
+		if diff := absDuration(vDur - aDur); diff >= opusFrameDuration {
+			t.Fatalf("seek #%d (%v): expected |vDur-aDur| < 20ms, got v=%v a=%v diff=%v", idx+1, wait, vDur, aDur, diff)
+		}
+
+		// Brief normal playback + PLI between seeks.
+		for i := 0; i < 3; i++ {
+			_ = ss.writeVideoSample(vt, idr, frameDur)
+		}
+		for i := 0; i < 5; i++ {
+			_ = ss.writeAudioSample(at, opusSilenceFrame, opusFrameDuration)
+		}
+		_ = ss.writeVideoSample(vt, idr, 0)
+	}
+
+	foundZeroDurPLI := false
+	for _, s := range vt.snapshot() {
+		if s.Duration > pauseVideoKeepaliveInterval {
+			t.Fatalf("video sample duration exceeded pauseVideoKeepaliveInterval (%v): %v", pauseVideoKeepaliveInterval, s.Duration)
+		}
+		if s.Duration == 0 {
+			foundZeroDurPLI = true
+		}
+	}
+	if !foundZeroDurPLI {
+		t.Fatalf("expected at least one PLI sample with Duration == 0")
+	}
+}
+
+func TestReconcileRTPClocksBothDirections(t *testing.T) {
+	ss := NewScreenStreamer("http://127.0.0.1:8080", "tok", "bot1", 80, nil)
+	vt := &fakeSampleWriter{}
+	at := &fakeSampleWriter{}
+	idr := []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88}
+
+	// Case 1: video ahead of audio by 95ms.
+	if err := ss.writeVideoSample(vt, idr, 95*time.Millisecond); err != nil {
+		t.Fatalf("writeVideoSample failed: %v", err)
+	}
+	ss.reconcileRTPClocks(context.Background(), vt, at, idr, time.Time{})
+	vDur, aDur := ss.rtpClockSnapshot()
+	if diff := absDuration(vDur - aDur); diff >= opusFrameDuration {
+		t.Fatalf("video-ahead reconcile failed: v=%v a=%v diff=%v", vDur, aDur, diff)
+	}
+
+	// Case 2: audio ahead of video by 260ms.
+	ss.resetRTPClocks()
+	vt = &fakeSampleWriter{}
+	at = &fakeSampleWriter{}
+	if err := ss.writeAudioSample(at, opusSilenceFrame, 260*time.Millisecond); err != nil {
+		t.Fatalf("writeAudioSample failed: %v", err)
+	}
+	ss.reconcileRTPClocks(context.Background(), vt, at, idr, time.Time{})
+	vDur, aDur = ss.rtpClockSnapshot()
+	if diff := absDuration(vDur - aDur); diff >= opusFrameDuration {
+		t.Fatalf("audio-ahead reconcile failed: v=%v a=%v diff=%v", vDur, aDur, diff)
+	}
+	for _, s := range vt.snapshot() {
+		if s.Duration > seekVideoKeepaliveInterval {
+			t.Fatalf("bridge video sample exceeded seekVideoKeepaliveInterval (%v): %v", seekVideoKeepaliveInterval, s.Duration)
+		}
+	}
+
+	ss.resetRTPClocks()
+	vDur, aDur = ss.rtpClockSnapshot()
+	if vDur != 0 || aDur != 0 {
+		t.Fatalf("expected resetRTPClocks to clear both clocks, got v=%v a=%v", vDur, aDur)
+	}
+}
+
+func TestKeepaliveSkippedWhenNoCachedIDR(t *testing.T) {
+	ss := NewScreenStreamer("http://127.0.0.1:8080", "tok", "bot1", 80, nil)
+	vt := &fakeSampleWriter{}
+	at := &fakeSampleWriter{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, stop := ss.startSeekKeepalive(ctx, vt, at, nil)
+	time.Sleep(80 * time.Millisecond)
+	stop()
+	cancel()
+
+	if len(vt.snapshot()) != 0 || len(at.snapshot()) != 0 {
+		t.Fatalf("expected no keepalive samples when cachedIDR is empty, got video=%d audio=%d", len(vt.snapshot()), len(at.snapshot()))
+	}
+	vDur, aDur := ss.rtpClockSnapshot()
+	if vDur != 0 || aDur != 0 {
+		t.Fatalf("expected clocks to stay at 0 when cachedIDR is empty, got v=%v a=%v", vDur, aDur)
+	}
 }
 
 
