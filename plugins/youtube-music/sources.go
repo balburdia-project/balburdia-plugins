@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,9 @@ var (
 	spotifyBase      = "https://open.spotify.com"
 	itunesLookupBase = "https://itunes.apple.com"
 	sourceHTTPClient = &http.Client{Timeout: 12 * time.Second}
+
+	spotifyThumbCacheMu sync.RWMutex
+	spotifyThumbCache   = make(map[string]string)
 
 	reSpotifyPath     = regexp.MustCompile(`(?i)(?:/intl-[a-z0-9-]+)?/(track|album|playlist)/([a-z0-9]+)`)
 	reDeezerPath      = regexp.MustCompile(`(?i)(?:/[a-z]{2}(?:-[a-z]{2})?)?/(track|album|playlist)/(\d+)`)
@@ -624,6 +628,63 @@ func resolveSpotifyURL(rawURL, requestedBy string, maxItems int) ([]QueueTrack, 
 	}}, nil
 }
 
+func extractSpotifyTrackID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "spotify:track:") {
+		id := strings.TrimSpace(trimmed[len("spotify:track:"):])
+		if idx := strings.IndexAny(id, "?&#/:"); idx >= 0 {
+			id = id[:idx]
+		}
+		return id
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		if m := reSpotifyPath.FindStringSubmatch(u.Path); len(m) >= 3 && strings.EqualFold(m[1], "track") {
+			return m[2]
+		}
+	}
+	return ""
+}
+
+func fetchSpotifyTrackThumbnail(trackID string) string {
+	id := strings.TrimSpace(trackID)
+	if id == "" {
+		return ""
+	}
+	spotifyThumbCacheMu.RLock()
+	if cached, ok := spotifyThumbCache[id]; ok {
+		spotifyThumbCacheMu.RUnlock()
+		return cached
+	}
+	spotifyThumbCacheMu.RUnlock()
+
+	base := strings.TrimRight(spotifyBase, "/")
+	trackURL := "https://open.spotify.com/track/" + url.PathEscape(id)
+	oembedURL := fmt.Sprintf("%s/oembed?url=%s", base, url.QueryEscape(trackURL))
+	body, err := fetchSourceBytes(oembedURL)
+	if err != nil {
+		return ""
+	}
+	var oe struct {
+		ThumbnailURL string `json:"thumbnail_url"`
+	}
+	if err := json.Unmarshal(body, &oe); err != nil {
+		return ""
+	}
+	thumb := cleanText(oe.ThumbnailURL)
+	if thumb != "" {
+		spotifyThumbCacheMu.Lock()
+		if len(spotifyThumbCache) > 2000 {
+			spotifyThumbCache = make(map[string]string)
+		}
+		spotifyThumbCache[id] = thumb
+		spotifyThumbCacheMu.Unlock()
+	}
+	return thumb
+}
+
 func parseSpotifyEmbedHTML(html, kind, requestedBy string, maxItems int) []QueueTrack {
 	sm := reNextDataScript.FindStringSubmatch(html)
 	if len(sm) < 2 {
@@ -638,6 +699,7 @@ func parseSpotifyEmbedHTML(html, kind, requestedBy string, maxItems int) []Queue
 		Name string `json:"name"`
 	}
 	type spTrackItem struct {
+		URI      string `json:"uri"`
 		Title    string `json:"title"`
 		Subtitle string `json:"subtitle"`
 		Duration int    `json:"duration"`
@@ -724,6 +786,7 @@ func parseSpotifyEmbedHTML(html, kind, requestedBy string, maxItems int) []Queue
 		}}
 	}
 
+	isPlaylist := kind == "playlist" || ent.Type == "playlist"
 	tracks := make([]QueueTrack, 0, len(ent.TrackList))
 	for _, item := range ent.TrackList {
 		title := cleanText(item.Title)
@@ -749,6 +812,8 @@ func parseSpotifyEmbedHTML(html, kind, requestedBy string, maxItems int) []Queue
 			RequestedBy:   requestedBy,
 			Source:        sourceSpotify,
 			SearchQuery:   buildLazySearchQuery(title, artist),
+			SourceTrackID: extractSpotifyTrackID(item.URI),
+			CoverFallback: isPlaylist && cover != "",
 		})
 		if len(tracks) >= maxItems {
 			break
@@ -966,8 +1031,10 @@ func parseAppleMusicPlaylistHTML(html, requestedBy string, maxItems int) []Queue
 				durSec = parseISO8601Duration(ds)
 			}
 			thumb := cover
+			coverIsFallback := cover != ""
 			if img, ok := tm["image"].(string); ok && strings.TrimSpace(img) != "" {
 				thumb = upgradeAppleArtworkURL(img)
+				coverIsFallback = false
 			}
 			tracks = append(tracks, QueueTrack{
 				Title:         title,
@@ -979,6 +1046,7 @@ func parseAppleMusicPlaylistHTML(html, requestedBy string, maxItems int) []Queue
 				RequestedBy:   requestedBy,
 				Source:        sourceAppleMusic,
 				SearchQuery:   buildLazySearchQuery(title, artist),
+				CoverFallback: coverIsFallback,
 			})
 			if len(tracks) >= maxItems {
 				return tracks

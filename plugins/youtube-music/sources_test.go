@@ -111,13 +111,23 @@ func TestResolveDeezerURL(t *testing.T) {
 }
 
 func TestResolveSpotifyURL_EmbedAndFallback(t *testing.T) {
+	spotifyThumbCacheMu.Lock()
+	spotifyThumbCache = make(map[string]string)
+	spotifyThumbCacheMu.Unlock()
+
+	oembedHits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/embed/playlist/abc123":
-			fmt.Fprint(w, `<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"type":"playlist","name":"My Mix","coverArt":{"sources":[{"url":"https://i.scdn.co/small.jpg","width":300},{"url":"https://i.scdn.co/big.jpg","width":640}]},"trackList":[{"title":"Song One","subtitle":"Band A,\u00a0Band B","duration":210000},{"title":"Song Two","subtitle":"Solo C","duration":195000}]}}}}}}</script></head></html>`)
+			fmt.Fprint(w, `<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"type":"playlist","name":"My Mix","coverArt":{"sources":[{"url":"https://i.scdn.co/small.jpg","width":300},{"url":"https://i.scdn.co/big.jpg","width":640}]},"trackList":[{"uri":"spotify:track:sp1","title":"Song One","subtitle":"Band A,\u00a0Band B","duration":210000},{"uri":"spotify:track:sp2","title":"Song Two","subtitle":"Solo C","duration":195000}]}}}}}}</script></head></html>`)
 		case "/embed/track/fallback1":
 			http.Error(w, "blocked", http.StatusForbidden)
 		case "/oembed":
+			oembedHits++
+			if r.URL.Query().Get("url") == "https://open.spotify.com/track/sp1" {
+				fmt.Fprint(w, `{"title":"Song One","author_name":"Band A","thumbnail_url":"https://i.scdn.co/sp1.jpg"}`)
+				return
+			}
 			fmt.Fprint(w, `{"title":"Fallback Song","author_name":"Fallback Artist","thumbnail_url":"https://i.scdn.co/fb.jpg"}`)
 		default:
 			http.NotFound(w, r)
@@ -135,6 +145,20 @@ func TestResolveSpotifyURL_EmbedAndFallback(t *testing.T) {
 	}
 	if pl[0].Artist != "Band A, Band B" || pl[0].DurationSec != 210 || pl[0].Thumbnail != "https://i.scdn.co/big.jpg" || pl[0].Source != sourceSpotify {
 		t.Fatalf("unexpected spotify item: %+v", pl[0])
+	}
+	if pl[0].SourceTrackID != "sp1" || !pl[0].CoverFallback {
+		t.Fatalf("expected SourceTrackID=sp1 and CoverFallback=true, got %+v", pl[0])
+	}
+
+	hitsBefore := oembedHits
+	if got := fetchSpotifyTrackThumbnail("sp1"); got != "https://i.scdn.co/sp1.jpg" {
+		t.Fatalf("fetchSpotifyTrackThumbnail(sp1) = %q, want sp1.jpg", got)
+	}
+	if got := fetchSpotifyTrackThumbnail("sp1"); got != "https://i.scdn.co/sp1.jpg" {
+		t.Fatalf("cached fetchSpotifyTrackThumbnail(sp1) = %q, want sp1.jpg", got)
+	}
+	if oembedHits != hitsBefore+1 {
+		t.Fatalf("expected /oembed cache hit (hits=%d, want %d)", oembedHits, hitsBefore+1)
 	}
 
 	fb, err := resolveSpotifyURL("https://open.spotify.com/track/fallback1", "bob", 10)

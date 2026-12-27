@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.3.4"
+	pluginVersion    = "0.3.5"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -161,6 +161,8 @@ type QueueTrack struct {
 	Source        string `json:"source,omitempty"`
 	SearchQuery   string `json:"search_query,omitempty"`
 	DirectAudio   bool   `json:"direct_audio,omitempty"`
+	SourceTrackID string `json:"-"`
+	CoverFallback bool   `json:"-"`
 }
 
 type BotCardQueueItem struct {
@@ -1083,11 +1085,113 @@ func (e *PlayerEngine) resolveLazyTrackMatch(ctx context.Context, track QueueTra
 		resolved.DurationSec = best.DurationSec
 		resolved.DurationLabel = formatDuration(best.DurationSec)
 	}
-	if resolved.Thumbnail == "" && best.Thumbnail != "" {
-		resolved.Thumbnail = best.Thumbnail
+	if resolved.Thumbnail == "" || resolved.CoverFallback {
+		if resolved.Source == sourceSpotify && resolved.SourceTrackID != "" {
+			if spThumb := fetchSpotifyTrackThumbnail(resolved.SourceTrackID); spThumb != "" {
+				resolved.Thumbnail = spThumb
+				resolved.CoverFallback = false
+			}
+		}
+		if resolved.Thumbnail == "" || resolved.CoverFallback {
+			ytThumb := strings.TrimSpace(best.Thumbnail)
+			if ytThumb == "" && best.ID != "" {
+				ytThumb = "https://i.ytimg.com/vi/" + best.ID + "/hqdefault.jpg"
+			}
+			if ytThumb != "" {
+				resolved.Thumbnail = ytThumb
+				resolved.CoverFallback = false
+			}
+		}
 	}
 	log.Printf("[youtube-music] [match] %s %q -> %q (%s)", resolved.Source, resolved.Title, best.Title, best.URL)
 	return resolved, nil
+}
+
+func (e *PlayerEngine) enrichSpotifyPlaylistThumbnails(trackIDs []string) {
+	if len(trackIDs) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(trackIDs))
+	unique := make([]string, 0, len(trackIDs))
+	for _, id := range trackIDs {
+		clean := strings.TrimSpace(id)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		unique = append(unique, clean)
+	}
+	if len(unique) == 0 {
+		return
+	}
+
+	const workers = 4
+	jobs := make(chan string, len(unique))
+	for _, id := range unique {
+		jobs <- id
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	var updatedAny bool
+	var stateMu sync.Mutex
+	lastSync := time.Time{}
+
+	for w := 0; w < workers && w < len(unique); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				thumb := fetchSpotifyTrackThumbnail(id)
+				if thumb != "" {
+					syncNow := false
+					e.mu.Lock()
+					if e.current != nil && e.current.SourceTrackID == id && (e.current.Thumbnail == "" || e.current.CoverFallback) {
+						e.current.Thumbnail = thumb
+						e.current.CoverFallback = false
+						syncNow = true
+						stateMu.Lock()
+						updatedAny = true
+						stateMu.Unlock()
+					}
+					for i := range e.queue {
+						if e.queue[i].SourceTrackID == id && (e.queue[i].Thumbnail == "" || e.queue[i].CoverFallback) {
+							e.queue[i].Thumbnail = thumb
+							e.queue[i].CoverFallback = false
+							stateMu.Lock()
+							updatedAny = true
+							stateMu.Unlock()
+							if i < 5 {
+								syncNow = true
+							}
+						}
+					}
+					e.mu.Unlock()
+
+					if syncNow {
+						stateMu.Lock()
+						allow := time.Since(lastSync) >= 800*time.Millisecond
+						if allow {
+							lastSync = time.Now()
+						}
+						stateMu.Unlock()
+						if allow {
+							_ = e.syncPlayerMessage()
+						}
+					}
+				}
+				time.Sleep(35 * time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+
+	stateMu.Lock()
+	changed := updatedAny
+	stateMu.Unlock()
+	if changed {
+		_ = e.syncPlayerMessage()
+	}
 }
 
 func (e *PlayerEngine) prefetchNextTrack(gen uint64) {
@@ -1117,8 +1221,9 @@ func (e *PlayerEngine) prefetchNextTrack(gen uint64) {
 			e.queue[0].DurationSec = resolved.DurationSec
 			e.queue[0].DurationLabel = resolved.DurationLabel
 		}
-		if e.queue[0].Thumbnail == "" && resolved.Thumbnail != "" {
+		if (e.queue[0].Thumbnail == "" || e.queue[0].CoverFallback) && resolved.Thumbnail != "" {
 			e.queue[0].Thumbnail = resolved.Thumbnail
+			e.queue[0].CoverFallback = resolved.CoverFallback
 		}
 	}
 	e.mu.Unlock()
@@ -1735,6 +1840,7 @@ func (e *PlayerEngine) runPlaybackWorker(
 			err = matchErr
 		} else {
 			track = resolved
+			thumbUpdated := false
 			e.mu.Lock()
 			if e.playbackGen == gen && e.current != nil {
 				e.current.URL = track.URL
@@ -1742,11 +1848,18 @@ func (e *PlayerEngine) runPlaybackWorker(
 					e.current.DurationSec = track.DurationSec
 					e.current.DurationLabel = track.DurationLabel
 				}
-				if e.current.Thumbnail == "" && track.Thumbnail != "" {
+				if (e.current.Thumbnail == "" || e.current.CoverFallback) && track.Thumbnail != "" && e.current.Thumbnail != track.Thumbnail {
 					e.current.Thumbnail = track.Thumbnail
+					e.current.CoverFallback = track.CoverFallback
+					thumbUpdated = true
 				}
 			}
 			e.mu.Unlock()
+			if thumbUpdated {
+				go func() {
+					_ = e.syncPlayerMessage()
+				}()
+			}
 		}
 	}
 
@@ -2019,6 +2132,16 @@ func (e *PlayerEngine) enqueueTracks(tracks []QueueTrack, voiceChannelID, voiceC
 		e.statusNote = fmt.Sprintf("%d faixa(s) adicionada(s) na fila.", count)
 	}
 	e.mu.Unlock()
+
+	var spotifyNeedThumb []string
+	for _, tr := range tracks {
+		if tr.Source == sourceSpotify && tr.SourceTrackID != "" && tr.CoverFallback {
+			spotifyNeedThumb = append(spotifyNeedThumb, tr.SourceTrackID)
+		}
+	}
+	if len(spotifyNeedThumb) > 0 {
+		go e.enrichSpotifyPlaylistThumbnails(spotifyNeedThumb)
+	}
 	return count, startedNew
 }
 
