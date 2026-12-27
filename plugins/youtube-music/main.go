@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.3.0"
+	pluginVersion    = "0.3.1"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -1668,6 +1668,38 @@ func (e *PlayerEngine) handleChatEvent(ev ChatEventPayload) {
 	}
 }
 
+func moveQueueItem(queue []QueueTrack, from, to int) ([]QueueTrack, bool) {
+	if from < 0 || from >= len(queue) || to < 0 || to >= len(queue) || from == to {
+		return queue, false
+	}
+	next := make([]QueueTrack, len(queue))
+	copy(next, queue)
+	item := next[from]
+	if from < to {
+		copy(next[from:to], next[from+1:to+1])
+	} else {
+		copy(next[to+1:from+1], next[to:from])
+	}
+	next[to] = item
+	return next, true
+}
+
+func (e *PlayerEngine) buildFullQueueSnapshotLocked() []BotCardQueueItem {
+	items := make([]BotCardQueueItem, 0, len(e.queue))
+	for i, tr := range e.queue {
+		items = append(items, BotCardQueueItem{
+			Index:         i,
+			Title:         tr.Title,
+			Artist:        tr.Artist,
+			DurationLabel: tr.DurationLabel,
+			Thumbnail:     tr.Thumbnail,
+			URL:           tr.URL,
+			RequestedBy:   tr.RequestedBy,
+		})
+	}
+	return items
+}
+
 func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{} {
 	e.mu.Lock()
 	targetChan := e.cfg.TextChannelID
@@ -1684,13 +1716,29 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 		reqBy = req.Username
 	}
 
-	// Search just lists results without altering voice/queue; every playback/queue action requires voice
+	// Search and full queue listing are read-only and do not require voice channel membership
 	if req.Action == "search" {
 		items, err := e.searchTracks(req.Value)
 		if err != nil {
 			return map[string]interface{}{"ok": false, "error": err.Error()}
 		}
 		return map[string]interface{}{"ok": true, "search_results": items}
+	}
+	if req.Action == "queue_list" {
+		e.mu.Lock()
+		items := e.buildFullQueueSnapshotLocked()
+		var nowPlaying *QueueTrack
+		if e.current != nil {
+			cp := *e.current
+			nowPlaying = &cp
+		}
+		e.mu.Unlock()
+		return map[string]interface{}{
+			"ok":          true,
+			"queue":       items,
+			"queue_total": len(items),
+			"now_playing": nowPlaying,
+		}
 	}
 
 	if strings.TrimSpace(req.VoiceChannelID) == "" {
@@ -1909,21 +1957,20 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 
 	case "shuffle":
 		e.mu.Lock()
-		e.shuffle = !e.shuffle
-		if e.shuffle && len(e.queue) > 1 {
+		e.shuffle = false
+		if len(e.queue) > 1 {
 			r := rand.New(rand.NewSource(time.Now().UnixNano()))
 			r.Shuffle(len(e.queue), func(i, j int) {
 				e.queue[i], e.queue[j] = e.queue[j], e.queue[i]
 			})
-		}
-		if e.shuffle {
-			e.statusNote = "Ordem aleatoria ativada"
+			e.statusNote = "Fila embaralhada por " + reqBy
 		} else {
-			e.statusNote = "Ordem aleatoria desativada"
+			e.statusNote = "Adicione pelo menos 2 faixas na fila para embaralhar."
 		}
+		items := e.buildFullQueueSnapshotLocked()
 		e.mu.Unlock()
 		_ = e.syncPlayerMessage()
-		return map[string]interface{}{"ok": true}
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
 
 	case "loop":
 		e.mu.Lock()
@@ -1983,9 +2030,10 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 			e.statusNote = "Tocando: " + chosen.Title + " (" + reqBy + ")"
 			e.startCurrentTrackLocked(0)
 		}
+		items := e.buildFullQueueSnapshotLocked()
 		e.mu.Unlock()
 		_ = e.syncPlayerMessage()
-		return map[string]interface{}{"ok": true}
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
 
 	case "queue_remove":
 		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
@@ -1997,42 +2045,93 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 			e.queue = append(e.queue[:idx], e.queue[idx+1:]...)
 			e.statusNote = "Faixa removida da fila."
 		}
+		items := e.buildFullQueueSnapshotLocked()
 		e.mu.Unlock()
 		_ = e.syncPlayerMessage()
-		return map[string]interface{}{"ok": true}
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
+
+	case "queue_move_top":
+		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
+		}
+		e.mu.Lock()
+		if idx > 0 && idx < len(e.queue) {
+			if moved, ok := moveQueueItem(e.queue, idx, 0); ok {
+				e.queue = moved
+				e.statusNote = fmt.Sprintf("Movida para proxima: %s (%s)", e.queue[0].Title, reqBy)
+			}
+		}
+		items := e.buildFullQueueSnapshotLocked()
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
+
+	case "queue_move_to":
+		parts := strings.Split(strings.TrimSpace(req.Value), ":")
+		if len(parts) != 2 {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
+		}
+		from, errFrom := strconv.Atoi(strings.TrimSpace(parts[0]))
+		to, errTo := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if errFrom != nil || errTo != nil {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
+		}
+		e.mu.Lock()
+		if from >= 0 && from < len(e.queue) {
+			if to < 0 {
+				to = 0
+			}
+			if to >= len(e.queue) {
+				to = len(e.queue) - 1
+			}
+			if moved, ok := moveQueueItem(e.queue, from, to); ok {
+				e.queue = moved
+				e.statusNote = fmt.Sprintf("Faixa movida para #%d: %s (%s)", to+1, e.queue[to].Title, reqBy)
+			}
+		}
+		items := e.buildFullQueueSnapshotLocked()
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
 
 	case "queue_move_up":
 		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
-		if err == nil {
-			e.mu.Lock()
-			if idx > 0 && idx < len(e.queue) {
-				e.queue[idx-1], e.queue[idx] = e.queue[idx], e.queue[idx-1]
-			}
-			e.mu.Unlock()
-			_ = e.syncPlayerMessage()
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
 		}
-		return map[string]interface{}{"ok": true}
+		e.mu.Lock()
+		if idx > 0 && idx < len(e.queue) {
+			e.queue[idx-1], e.queue[idx] = e.queue[idx], e.queue[idx-1]
+		}
+		items := e.buildFullQueueSnapshotLocked()
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
 
 	case "queue_move_down":
 		idx, err := strconv.Atoi(strings.TrimSpace(req.Value))
-		if err == nil {
-			e.mu.Lock()
-			if idx >= 0 && idx+1 < len(e.queue) {
-				e.queue[idx+1], e.queue[idx] = e.queue[idx], e.queue[idx+1]
-			}
-			e.mu.Unlock()
-			_ = e.syncPlayerMessage()
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": "indice invalido"}
 		}
-		return map[string]interface{}{"ok": true}
+		e.mu.Lock()
+		if idx >= 0 && idx+1 < len(e.queue) {
+			e.queue[idx+1], e.queue[idx] = e.queue[idx], e.queue[idx+1]
+		}
+		items := e.buildFullQueueSnapshotLocked()
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
 
 	case "queue_clear":
 		e.mu.Lock()
 		e.queue = nil
 		e.queuePage = 1
 		e.statusNote = "Fila limpa por " + reqBy
+		items := e.buildFullQueueSnapshotLocked()
 		e.mu.Unlock()
 		_ = e.syncPlayerMessage()
-		return map[string]interface{}{"ok": true}
+		return map[string]interface{}{"ok": true, "queue": items, "queue_total": len(items)}
 
 	case "queue_page_prev":
 		e.mu.Lock()

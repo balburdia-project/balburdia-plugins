@@ -8,7 +8,7 @@ Repositório oficial de plugins e catálogo do Marketplace para o Balburdia.
 
 | Plugin | ID | Versão | Descrição |
 | :--- | :--- | :--- | :--- |
-| **[Balburdia Music](plugins/youtube-music/README.md)** | `youtube-music` | `0.3.0` | Reprodutor multi-fonte de músicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de áudio / rádios online. |
+| **[Balburdia Music](plugins/youtube-music/README.md)** | `youtube-music` | `0.3.1` | Reprodutor multi-fonte de músicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de áudio / rádios online. Inclui embaralhar em 1 clique, mover para o topo (`#1`) e gerenciamento completo da fila. |
 | **Balburdia Watch** | `balburdia-watch` | `0.1.13` | Plugin independente não oficial para assistir filmes e séries na sala de voz diretamente do seu próprio servidor Jellyfin. |
 
 ## Estrutura do Repositório

@@ -1,4 +1,4 @@
-# Balburdia Music (`youtube-music`) v0.3.0
+# Balburdia Music (`youtube-music`) v0.3.1
 
 Real-time multi-source music and playlist player for Balburdia voice channels, driven by an interactive player card pinned to a configured text channel.
 
@@ -25,7 +25,8 @@ Real-time multi-source music and playlist player for Balburdia voice channels, d
 
 - Pin card in a dedicated text channel with live progress bar, cover art, artist, requester, volume, and active voice room.
 - Inline Search button (supports text queries and links from all supported sources).
-- Controls: Previous, Play/Pause, Next, Stop, Shuffle, Repeat (`off` / `track` / `queue`), Volume (`-10%` / `+10%`), optional Video toggle, and paginated queue management (play now, move up/down, remove, clear).
+- Controls: Previous, Play/Pause, Next, Stop, one-click Shuffle (non-toggleable), Repeat (`off` / `track` / `queue`), Volume (`-10%` / `+10%`), optional Video toggle, and paginated queue management (play now, move to top `#1`, move up/down, remove, clear).
+- Full queue manager actions (`queue_list`, `queue_move_top`, `queue_move_to`) power the in-app **Manage Queue** popup with instant search filtering, drag-and-drop reordering, and quick track controls without leaving Balburdia.
 
 ## Configuration Fields
 
