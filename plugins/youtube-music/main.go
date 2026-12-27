@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.2.13"
+	pluginVersion    = "0.3.0"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -156,6 +156,9 @@ type QueueTrack struct {
 	Thumbnail     string `json:"thumbnail"`
 	URL           string `json:"url"`
 	RequestedBy   string `json:"requested_by"`
+	Source        string `json:"source,omitempty"`
+	SearchQuery   string `json:"search_query,omitempty"`
+	DirectAudio   bool   `json:"direct_audio,omitempty"`
 }
 
 type BotCardQueueItem struct {
@@ -503,7 +506,7 @@ func (e *PlayerEngine) buildCardJSONLocked() string {
 		PluginID:          e.pluginID,
 		Kind:              "music_player",
 		Title:             "Music Player",
-		Subtitle:          "Entre em um canal de voz e envie o nome ou link de uma musica ou playlist.",
+		Subtitle:          "Entre em um canal de voz e envie o nome ou link (YouTube, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp ou stream direto).",
 		AccentColor:       "#5865f2",
 		VoiceChannelName:  voiceLabel,
 		IsPlaying:         e.isPlaying,
@@ -695,7 +698,7 @@ func classifyYouTubeTarget(raw string) (target string, isURL bool, isExplicitPla
 	hasPlaylistPath := strings.Contains(lowerPath, "/playlist")
 	listID = strings.TrimSpace(q.Get("list"))
 	hasListParam := listID != ""
-	isExplicitPlaylist = hasPlaylistPath || hasListParam
+	isExplicitPlaylist = hasPlaylistPath || hasListParam || isSoundCloudOrBandcampPlaylist(trimmed)
 
 	if isExplicitPlaylist && isYouTubeHost && hasListParam {
 		if isStandaloneYouTubePlaylistID(listID) {
@@ -721,15 +724,26 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 		return nil, fmt.Errorf("consulta vazia")
 	}
 
+	multiTracks, handled, effectiveSource, expandedURL, multiErr := resolveTrackViaMultiSource(trimmed, requestedBy, maxItems)
+	if handled {
+		return multiTracks, multiErr
+	}
+	trimmed = expandedURL
+
 	ytdlpPath := e.findYTDLP()
 	if ytdlpPath == "" {
 		return nil, fmt.Errorf("yt-dlp nao encontrado no servidor")
 	}
 
 	target, isURL, isExplicitPlaylist, listID := classifyYouTubeTarget(trimmed)
+	isYT := isYouTubeTarget(target)
+	trackSource := effectiveSource
+	if trackSource == "" && isYT {
+		trackSource = sourceYouTube
+	}
 
 	cookiesPath := e.cookiesFilePath()
-	cookiesActive := hasCookiesFile(cookiesPath)
+	cookiesActive := isYT && hasCookiesFile(cookiesPath)
 	runtimeFlags := detectYTDLPRuntimeFlags(ytdlpPath)
 
 	runResolve := func(extraArgs ...string) ([]byte, string, error) {
@@ -760,7 +774,7 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 	}
 
 	out, errText, err := runResolve()
-	if err != nil && cookiesActive {
+	if err != nil && isYT && cookiesActive {
 		out2, errText2, err2 := runResolve("--extractor-args", "youtube:player_client=web_safari,web,mweb")
 		if err2 == nil {
 			out, errText, err = out2, errText2, nil
@@ -854,6 +868,7 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 			Thumbnail:     pickThumb(id, finalURL, thumb, thumbs),
 			URL:           finalURL,
 			RequestedBy:   requestedBy,
+			Source:        trackSource,
 		}
 	}
 
@@ -886,13 +901,189 @@ func (e *PlayerEngine) resolveTracks(query, requestedBy string, maxItems int) ([
 	}, nil
 }
 
+func (e *PlayerEngine) resolveLazyTrackMatch(ctx context.Context, track QueueTrack) (QueueTrack, error) {
+	query := strings.TrimSpace(track.SearchQuery)
+	if query == "" {
+		query = buildLazySearchQuery(track.Title, track.Artist)
+	}
+	if query == "" {
+		return track, fmt.Errorf("faixa sem metadados para busca no YouTube")
+	}
+
+	ytdlpPath := e.findYTDLP()
+	if ytdlpPath == "" {
+		return track, fmt.Errorf("yt-dlp nao encontrado no servidor")
+	}
+
+	target := "ytsearch5:" + query
+	cookiesPath := e.cookiesFilePath()
+	cookiesActive := hasCookiesFile(cookiesPath)
+	runtimeFlags := detectYTDLPRuntimeFlags(ytdlpPath)
+
+	runSearch := func(extraArgs ...string) ([]byte, string, error) {
+		args := []string{"--flat-playlist", "--dump-single-json", "--no-warnings", "--playlist-end", "5"}
+		args = append(args, runtimeFlags...)
+		args = append(args, extraArgs...)
+		if cookiesActive {
+			args = append(args, "--cookies", cookiesPath)
+		}
+		args = append(args, target)
+		var stderrBuf bytes.Buffer
+		cmd := exec.CommandContext(ctx, ytdlpPath, args...)
+		cmd.Stderr = &stderrBuf
+		cmdOut, cmdErr := cmd.Output()
+		return cmdOut, strings.TrimSpace(stderrBuf.String()), cmdErr
+	}
+
+	out, errText, err := runSearch()
+	if err != nil && cookiesActive && ctx.Err() == nil {
+		out2, errText2, err2 := runSearch("--extractor-args", "youtube:player_client=web_safari,web,mweb")
+		if err2 == nil {
+			out, errText, err = out2, errText2, nil
+		} else {
+			errText = errText + " " + errText2
+		}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return track, ctx.Err()
+		}
+		if isYouTubeAgeRestrictedError(errText) {
+			return track, fmt.Errorf(ageRestrictedMsg)
+		}
+		return track, fmt.Errorf("nao foi possivel localizar %q no YouTube: %w", track.Title, err)
+	}
+
+	var parsed struct {
+		Entries []struct {
+			ID         string  `json:"id"`
+			Title      string  `json:"title"`
+			Uploader   string  `json:"uploader"`
+			Channel    string  `json:"channel"`
+			Duration   float64 `json:"duration"`
+			WebpageURL string  `json:"webpage_url"`
+			URL        string  `json:"url"`
+			Thumbnail  string  `json:"thumbnail"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return track, err
+	}
+
+	candidates := make([]ytSearchCandidate, 0, len(parsed.Entries))
+	for _, ent := range parsed.Entries {
+		if strings.TrimSpace(ent.Title) == "" {
+			continue
+		}
+		u := strings.TrimSpace(ent.WebpageURL)
+		if u == "" {
+			u = strings.TrimSpace(ent.URL)
+		}
+		if u != "" && !strings.HasPrefix(u, "http") && ent.ID != "" {
+			u = "https://www.youtube.com/watch?v=" + ent.ID
+		}
+		if u == "" {
+			continue
+		}
+		candidates = append(candidates, ytSearchCandidate{
+			ID:          ent.ID,
+			Title:       ent.Title,
+			Channel:     ent.Channel,
+			Uploader:    ent.Uploader,
+			DurationSec: int(ent.Duration),
+			URL:         u,
+			Thumbnail:   ent.Thumbnail,
+		})
+	}
+
+	best, ok := pickBestYouTubeCandidate(track, candidates)
+	if !ok {
+		return track, fmt.Errorf("nenhuma correspondencia encontrada no YouTube para %q", track.Title)
+	}
+
+	resolved := track
+	resolved.URL = best.URL
+	if resolved.DurationSec <= 0 && best.DurationSec > 0 {
+		resolved.DurationSec = best.DurationSec
+		resolved.DurationLabel = formatDuration(best.DurationSec)
+	}
+	if resolved.Thumbnail == "" && best.Thumbnail != "" {
+		resolved.Thumbnail = best.Thumbnail
+	}
+	log.Printf("[youtube-music] [match] %s %q -> %q (%s)", resolved.Source, resolved.Title, best.Title, best.URL)
+	return resolved, nil
+}
+
+func (e *PlayerEngine) prefetchNextTrack(gen uint64) {
+	e.mu.Lock()
+	if e.playbackGen != gen || len(e.queue) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	next := e.queue[0]
+	if next.URL != "" || next.SearchQuery == "" {
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	resolved, err := e.resolveLazyTrackMatch(ctx, next)
+	if err != nil || resolved.URL == "" {
+		return
+	}
+
+	e.mu.Lock()
+	if len(e.queue) > 0 && e.queue[0].URL == "" && e.queue[0].SearchQuery == next.SearchQuery {
+		e.queue[0].URL = resolved.URL
+		if e.queue[0].DurationSec <= 0 && resolved.DurationSec > 0 {
+			e.queue[0].DurationSec = resolved.DurationSec
+			e.queue[0].DurationLabel = resolved.DurationLabel
+		}
+		if e.queue[0].Thumbnail == "" && resolved.Thumbnail != "" {
+			e.queue[0].Thumbnail = resolved.Thumbnail
+		}
+	}
+	e.mu.Unlock()
+}
+
 func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
 	trimmed := strings.TrimSpace(query)
 	if trimmed == "" {
 		return nil, fmt.Errorf("digite o nome ou link da musica")
 	}
+	isURL := isHTTPURL(trimmed)
+	if isURL {
+		multiTracks, handled, _, expandedURL, multiErr := resolveTrackViaMultiSource(trimmed, "", 5)
+		if handled {
+			if multiErr != nil {
+				return nil, multiErr
+			}
+			items := make([]SearchResultItem, 0, len(multiTracks))
+			for _, tr := range multiTracks {
+				u := tr.URL
+				if u == "" {
+					u = tr.SearchQuery
+				}
+				items = append(items, SearchResultItem{
+					Title:         tr.Title,
+					Artist:        tr.Artist,
+					DurationLabel: tr.DurationLabel,
+					DurationSec:   tr.DurationSec,
+					Thumbnail:     tr.Thumbnail,
+					URL:           u,
+				})
+				if len(items) >= 5 {
+					break
+				}
+			}
+			return items, nil
+		}
+		trimmed = expandedURL
+	}
+
 	ytdlpPath := e.findYTDLP()
-	isURL := strings.HasPrefix(strings.ToLower(trimmed), "http://") || strings.HasPrefix(strings.ToLower(trimmed), "https://")
 	if ytdlpPath == "" {
 		return nil, fmt.Errorf("yt-dlp nao encontrado no servidor")
 	}
@@ -902,8 +1093,9 @@ func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
 		target = "ytsearch5:" + trimmed
 	}
 
+	isYT := isYouTubeTarget(target)
 	cookiesPath := e.cookiesFilePath()
-	cookiesActive := hasCookiesFile(cookiesPath)
+	cookiesActive := isYT && hasCookiesFile(cookiesPath)
 	runtimeFlags := detectYTDLPRuntimeFlags(ytdlpPath)
 
 	runSearchCmd := func(extraArgs ...string) ([]byte, string, error) {
@@ -922,7 +1114,7 @@ func (e *PlayerEngine) searchTracks(query string) ([]SearchResultItem, error) {
 	}
 
 	out, errText, err := runSearchCmd()
-	if err != nil && isURL && cookiesActive {
+	if err != nil && isURL && isYT && cookiesActive {
 		out2, errText2, err2 := runSearchCmd("--extractor-args", "youtube:player_client=web_safari,web,mweb")
 		if err2 == nil {
 			out, errText, err = out2, errText2, nil
@@ -1197,29 +1389,43 @@ func (e *PlayerEngine) runPlaybackWorker(
 	var err error
 	playedWithVideo := false
 
-	if wantVideo {
-		if enableErr := e.voicePlayer.EnableVideoTrack(); enableErr != nil {
-			log.Printf("[youtube-music] [stream] Nao foi possivel ativar video na tela (%v) - seguindo somente audio", enableErr)
-			e.voicePlayer.DisableVideoTrack()
+	if track.DirectAudio {
+		wantVideo = false
+	}
+
+	if track.URL == "" && track.SearchQuery != "" {
+		resolved, matchErr := e.resolveLazyTrackMatch(ctx, track)
+		if ctx.Err() != nil {
+			return
+		}
+		if matchErr != nil {
+			err = matchErr
+		} else {
+			track = resolved
 			e.mu.Lock()
-			if e.playbackGen == gen {
-				e.statusNote = "Video indisponivel para esta faixa - tocando somente audio."
+			if e.playbackGen == gen && e.current != nil {
+				e.current.URL = track.URL
+				if e.current.DurationSec <= 0 && track.DurationSec > 0 {
+					e.current.DurationSec = track.DurationSec
+					e.current.DurationLabel = track.DurationLabel
+				}
+				if e.current.Thumbnail == "" && track.Thumbnail != "" {
+					e.current.Thumbnail = track.Thumbnail
+				}
 			}
 			e.mu.Unlock()
-		} else {
-			wroteAny, videoFinished, videoErr := e.voicePlayer.PlayVideoStream(
-				ctx,
-				track.URL,
-				videoQuality,
-				volumePercent,
-				startSec,
-				onProgressSec,
-			)
-			if ctx.Err() != nil {
-				return
-			}
-			if videoErr != nil && !wroteAny {
-				log.Printf("[youtube-music] [stream] Falha ao iniciar video (%v) - fallback automatico para somente audio", videoErr)
+		}
+	}
+
+	if err == nil && track.URL != "" {
+		if track.DirectAudio {
+			e.voicePlayer.MarkDirectAudioURL(track.URL)
+		}
+		go e.prefetchNextTrack(gen)
+
+		if wantVideo {
+			if enableErr := e.voicePlayer.EnableVideoTrack(); enableErr != nil {
+				log.Printf("[youtube-music] [stream] Nao foi possivel ativar video na tela (%v) - seguindo somente audio", enableErr)
 				e.voicePlayer.DisableVideoTrack()
 				e.mu.Lock()
 				if e.playbackGen == gen {
@@ -1227,27 +1433,48 @@ func (e *PlayerEngine) runPlaybackWorker(
 				}
 				e.mu.Unlock()
 			} else {
-				playedWithVideo = true
-				finishedNormally = videoFinished
-				err = videoErr
+				wroteAny, videoFinished, videoErr := e.voicePlayer.PlayVideoStream(
+					ctx,
+					track.URL,
+					videoQuality,
+					volumePercent,
+					startSec,
+					onProgressSec,
+				)
+				if ctx.Err() != nil {
+					return
+				}
+				if videoErr != nil && !wroteAny {
+					log.Printf("[youtube-music] [stream] Falha ao iniciar video (%v) - fallback automatico para somente audio", videoErr)
+					e.voicePlayer.DisableVideoTrack()
+					e.mu.Lock()
+					if e.playbackGen == gen {
+						e.statusNote = "Video indisponivel para esta faixa - tocando somente audio."
+					}
+					e.mu.Unlock()
+				} else {
+					playedWithVideo = true
+					finishedNormally = videoFinished
+					err = videoErr
+				}
 			}
+		} else {
+			e.voicePlayer.DisableVideoTrack()
 		}
-	} else {
-		e.voicePlayer.DisableVideoTrack()
-	}
 
-	if !playedWithVideo {
-		if ctx.Err() != nil {
-			return
+		if !playedWithVideo {
+			if ctx.Err() != nil {
+				return
+			}
+			finishedNormally, err = e.voicePlayer.PlayStream(
+				ctx,
+				track.URL,
+				volumePercent,
+				startSec,
+				isPausedFn,
+				onProgressSec,
+			)
 		}
-		finishedNormally, err = e.voicePlayer.PlayStream(
-			ctx,
-			track.URL,
-			volumePercent,
-			startSec,
-			isPausedFn,
-			onProgressSec,
-		)
 	}
 
 	if ctx.Err() != nil {

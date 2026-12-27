@@ -1,13 +1,13 @@
 {
   "id": "youtube-music",
   "name": "Balburdia Music",
-  "version": "0.2.13",
-  "description": "Reprodutor de musicas e playlists do YouTube em tempo real com card interativo no canal selecionado, busca por nome ou link e gerenciamento visual da fila.",
-  "description_en": "Real-time YouTube music and playlist player with an interactive channel card, search by name or URL, and visual queue controls.",
+  "version": "0.3.0",
+  "description": "Reprodutor multi-fonte de musicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de audio, com card interativo no canal selecionado.",
+  "description_en": "Real-time multi-source music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams, with an interactive channel card and visual queue controls.",
   "author": "Balburdia Project",
   "binary_name": "youtube-music",
   "category": "music",
-  "tags": ["music", "youtube", "audio", "playlist"],
+  "tags": ["music", "youtube", "spotify", "deezer", "apple-music", "soundcloud", "bandcamp", "radio", "audio", "playlist"],
   "config_schema": [
     {
       "key": "text_channel_id",

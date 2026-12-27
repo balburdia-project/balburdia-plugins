@@ -4,17 +4,29 @@
 
 Official plugin repository and Marketplace catalog for Balburdia.
 
+## Available Plugins
+
+| Plugin | ID | Version | Description |
+| :--- | :--- | :--- | :--- |
+| **[Balburdia Music](plugins/youtube-music/README.md)** | `youtube-music` | `0.3.0` | Multi-source real-time music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams / online radio. |
+| **Balburdia Watch** | `balburdia-watch` | `0.1.13` | Independent unofficial watch-party plugin for streaming movies and series from your own Jellyfin server to the voice room screen. |
+
 ## Repository Structure
 
 ```text
 balburdia-plugins/
 ├── registry.json                  # Catalog read by the Balburdia Marketplace
 ├── plugins/
-│   └── youtube-music/
-│       ├── manifest.json          # Metadata, version, and UI configuration form
-│       ├── icon.svg               # Official icon displayed in the Marketplace
-│       ├── go.mod
-│       └── main.go                # Isolated plugin binary
+│   ├── youtube-music/
+│   │   ├── README.md              # Supported sources, configuration, and cookies.txt guide
+│   │   ├── manifest.json          # Metadata, version, and UI configuration form
+│   │   ├── icon.jpg               # Official icon displayed in the Marketplace
+│   │   ├── go.mod
+│   │   ├── main.go                # Isolated plugin binary
+│   │   ├── sources.go             # Multi-source resolvers and YouTube matching
+│   │   └── voice_player.go        # WebRTC audio/video player and stream cache
+│   └── balburdia-watch/
+│       └── ...                    # Jellyfin watch-party plugin
 └── .github/
     └── workflows/
         └── release-plugins.yml    # Automated build and publishing to Releases

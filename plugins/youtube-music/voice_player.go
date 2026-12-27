@@ -70,6 +70,7 @@ type VoicePlayer struct {
 	cachedVideoURL      string
 	cachedVideoAudioURL string
 	cachedVideoExp      time.Time
+	directAudioURLs     map[string]bool
 }
 
 func newVoicePlayer(
@@ -85,6 +86,7 @@ func newVoicePlayer(
 		cookiesPathFn:         cookiesPathFn,
 		ytdlpPathFn:           ytdlpPathFn,
 		onRoomOccupancyChange: onRoomOccupancyChange,
+		directAudioURLs:       make(map[string]bool),
 	}
 	vp.volumePercent.Store(70)
 	return vp
@@ -768,6 +770,33 @@ func findFFmpegBinary() string {
 	return ""
 }
 
+func (vp *VoicePlayer) MarkDirectAudioURL(trackURL string) {
+	key := strings.TrimSpace(trackURL)
+	if key == "" {
+		return
+	}
+	vp.mu.Lock()
+	if vp.directAudioURLs == nil {
+		vp.directAudioURLs = make(map[string]bool)
+	}
+	vp.directAudioURLs[key] = true
+	vp.mu.Unlock()
+}
+
+func (vp *VoicePlayer) isKnownDirectAudioURL(trackURL string) bool {
+	key := strings.TrimSpace(trackURL)
+	if key == "" {
+		return false
+	}
+	if isDirectAudioStreamURL(key) {
+		return true
+	}
+	vp.mu.Lock()
+	ok := vp.directAudioURLs != nil && vp.directAudioURLs[key]
+	vp.mu.Unlock()
+	return ok
+}
+
 func (vp *VoicePlayer) runYTDLPResolve(ctx context.Context, ytdlp, target, cookiesPath string, extraArgs ...string) (string, error) {
 	args := []string{
 		"-f", "bestaudio[ext=webm]/bestaudio/best",
@@ -777,7 +806,7 @@ func (vp *VoicePlayer) runYTDLPResolve(ctx context.Context, ytdlp, target, cooki
 	}
 	args = append(args, detectYTDLPRuntimeFlags(ytdlp)...)
 	args = append(args, extraArgs...)
-	if hasCookiesFile(cookiesPath) {
+	if isYouTubeTarget(target) && hasCookiesFile(cookiesPath) {
 		args = append(args, "--cookies", cookiesPath)
 	}
 	args = append(args, target)
@@ -812,6 +841,10 @@ func (vp *VoicePlayer) invalidateCachedAudioURL(trackURL string) {
 
 func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, trackURL string) (string, bool, error) {
 	key := strings.TrimSpace(trackURL)
+	if vp.isKnownDirectAudioURL(key) {
+		log.Printf("[youtube-music] [stream] Stream direto detectado (bypass yt-dlp)")
+		return key, false, nil
+	}
 	vp.mu.Lock()
 	if key != "" && vp.cachedTrackURL == key && vp.cachedAudioURL != "" && time.Now().Before(vp.cachedAudioExp) {
 		cached := vp.cachedAudioURL
@@ -833,8 +866,9 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 		target = "ytsearch1:" + target
 	}
 
+	isYT := isYouTubeTarget(target)
 	cookiesPath := vp.cookiesPathFn()
-	cookiesActive := hasCookiesFile(cookiesPath)
+	cookiesActive := isYT && hasCookiesFile(cookiesPath)
 	fallbackClient := "youtube:player_client=android,ios,tv_embedded"
 	if cookiesActive {
 		fallbackClient = "youtube:player_client=web_safari,web,mweb"
@@ -842,6 +876,8 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 	var resolved string
 	if u, err := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath); err == nil {
 		resolved = u
+	} else if !isYT {
+		return "", false, err
 	} else {
 		// Automatic fallback client profile when YouTube bot check/cookies error occurs
 		if u2, err2 := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath, "--extractor-args", fallbackClient); err2 == nil {
