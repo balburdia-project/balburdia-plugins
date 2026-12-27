@@ -61,16 +61,18 @@ type VoicePlayer struct {
 	iceClosedOnce       bool
 	botSeenInRoom       bool
 	closing             bool
-	volumePercent       atomic.Int32
-	cachedTrackURL      string
-	cachedAudioURL      string
-	cachedAudioExp      time.Time
-	cachedVideoTrackURL string
-	cachedVideoQuality  string
-	cachedVideoURL      string
-	cachedVideoAudioURL string
-	cachedVideoExp      time.Time
-	directAudioURLs     map[string]bool
+	volumePercent        atomic.Int32
+	cachedTrackURL       string
+	cachedAudioLang      string
+	cachedAudioURL       string
+	cachedAudioExp       time.Time
+	cachedVideoTrackURL  string
+	cachedVideoQuality   string
+	cachedVideoAudioLang string
+	cachedVideoURL       string
+	cachedVideoAudioURL  string
+	cachedVideoExp       time.Time
+	directAudioURLs      map[string]bool
 }
 
 func newVoicePlayer(
@@ -797,9 +799,12 @@ func (vp *VoicePlayer) isKnownDirectAudioURL(trackURL string) bool {
 	return ok
 }
 
-func (vp *VoicePlayer) runYTDLPResolve(ctx context.Context, ytdlp, target, cookiesPath string, extraArgs ...string) (string, error) {
+func (vp *VoicePlayer) runYTDLPResolve(ctx context.Context, ytdlp, target, cookiesPath, formatSelector string, extraArgs ...string) (string, error) {
+	if strings.TrimSpace(formatSelector) == "" {
+		formatSelector = "bestaudio[ext=webm]/bestaudio/best"
+	}
 	args := []string{
-		"-f", "bestaudio[ext=webm]/bestaudio/best",
+		"-f", formatSelector,
 		"--no-playlist",
 		"-g",
 		"--no-warnings",
@@ -833,20 +838,22 @@ func (vp *VoicePlayer) invalidateCachedAudioURL(trackURL string) {
 	vp.mu.Lock()
 	if key == "" || vp.cachedTrackURL == key {
 		vp.cachedTrackURL = ""
+		vp.cachedAudioLang = ""
 		vp.cachedAudioURL = ""
 		vp.cachedAudioExp = time.Time{}
 	}
 	vp.mu.Unlock()
 }
 
-func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, trackURL string) (string, bool, error) {
+func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, trackURL, audioLang string) (string, bool, error) {
 	key := strings.TrimSpace(trackURL)
+	cleanLang := sanitizeAudioLang(audioLang)
 	if vp.isKnownDirectAudioURL(key) {
 		log.Printf("[youtube-music] [stream] Stream direto detectado (bypass yt-dlp)")
 		return key, false, nil
 	}
 	vp.mu.Lock()
-	if key != "" && vp.cachedTrackURL == key && vp.cachedAudioURL != "" && time.Now().Before(vp.cachedAudioExp) {
+	if key != "" && vp.cachedTrackURL == key && vp.cachedAudioLang == cleanLang && vp.cachedAudioURL != "" && time.Now().Before(vp.cachedAudioExp) {
 		cached := vp.cachedAudioURL
 		vp.mu.Unlock()
 		log.Printf("[youtube-music] [stream] Usando URL em cache")
@@ -854,7 +861,11 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 	}
 	vp.mu.Unlock()
 
-	log.Printf("[youtube-music] [stream] Resolvendo stream via yt-dlp")
+	if cleanLang != "" {
+		log.Printf("[youtube-music] [stream] Resolvendo stream via yt-dlp (audio=%s)", cleanLang)
+	} else {
+		log.Printf("[youtube-music] [stream] Resolvendo stream via yt-dlp")
+	}
 
 	ytdlp := vp.ytdlpPathFn()
 	if ytdlp == "" {
@@ -867,6 +878,10 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 	}
 
 	isYT := isYouTubeTarget(target)
+	formatSelector := "bestaudio[ext=webm]/bestaudio/best"
+	if isYT {
+		formatSelector = buildYTDLPAudioFormatSelector(cleanLang)
+	}
 	cookiesPath := vp.cookiesPathFn()
 	cookiesActive := isYT && hasCookiesFile(cookiesPath)
 	fallbackClient := "youtube:player_client=android,ios,tv_embedded"
@@ -874,13 +889,13 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 		fallbackClient = "youtube:player_client=web_safari,web,mweb"
 	}
 	var resolved string
-	if u, err := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath); err == nil {
+	if u, err := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath, formatSelector); err == nil {
 		resolved = u
 	} else if !isYT {
 		return "", false, err
 	} else {
 		// Automatic fallback client profile when YouTube bot check/cookies error occurs
-		if u2, err2 := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath, "--extractor-args", fallbackClient); err2 == nil {
+		if u2, err2 := vp.runYTDLPResolve(ctx, ytdlp, target, cookiesPath, formatSelector, "--extractor-args", fallbackClient); err2 == nil {
 			resolved = u2
 		} else {
 			combined := err.Error() + " " + err2.Error()
@@ -898,6 +913,7 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 	if key != "" && resolved != "" {
 		vp.mu.Lock()
 		vp.cachedTrackURL = key
+		vp.cachedAudioLang = cleanLang
 		vp.cachedAudioURL = resolved
 		vp.cachedAudioExp = time.Now().Add(20 * time.Minute)
 		vp.mu.Unlock()
@@ -906,13 +922,25 @@ func (vp *VoicePlayer) resolveStreamAudioURLWithCache(ctx context.Context, track
 }
 
 func (vp *VoicePlayer) resolveStreamAudioURL(ctx context.Context, trackURL string) (string, error) {
-	u, _, err := vp.resolveStreamAudioURLWithCache(ctx, trackURL)
+	u, _, err := vp.resolveStreamAudioURLWithCache(ctx, trackURL, "")
 	return u, err
 }
 
 func (vp *VoicePlayer) PlayStream(
 	ctx context.Context,
 	trackURL string,
+	volumePercent int,
+	startSec int,
+	isPausedFn func() bool,
+	onProgressSec func(sec int),
+) (finishedNormally bool, err error) {
+	return vp.PlayStreamWithAudio(ctx, trackURL, "", volumePercent, startSec, isPausedFn, onProgressSec)
+}
+
+func (vp *VoicePlayer) PlayStreamWithAudio(
+	ctx context.Context,
+	trackURL string,
+	audioLang string,
 	volumePercent int,
 	startSec int,
 	isPausedFn func() bool,
@@ -937,7 +965,7 @@ func (vp *VoicePlayer) PlayStream(
 		return false, fmt.Errorf("ffmpeg nao encontrado no servidor")
 	}
 
-	audioURL, fromCache, err := vp.resolveStreamAudioURLWithCache(ctx, trackURL)
+	audioURL, fromCache, err := vp.resolveStreamAudioURLWithCache(ctx, trackURL, audioLang)
 	if err != nil {
 		return false, err
 	}
@@ -956,7 +984,7 @@ func (vp *VoicePlayer) PlayStream(
 		log.Printf("[youtube-music] [stream] Revalidando URL via yt-dlp apos falha inicial (%v)", err)
 		_ = fromCache
 		vp.invalidateCachedAudioURL(trackURL)
-		freshURL, _, resolveErr := vp.resolveStreamAudioURLWithCache(ctx, trackURL)
+		freshURL, _, resolveErr := vp.resolveStreamAudioURLWithCache(ctx, trackURL, audioLang)
 		if resolveErr == nil && freshURL != "" {
 			_, finishedNormally, err = vp.playStreamWithAudioURL(ctx, track, ffmpegPath, freshURL, startSec, isPausedFn, onProgressSec)
 		}

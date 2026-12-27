@@ -1,7 +1,7 @@
 {
   "id": "youtube-music",
   "name": "Balburdia Music",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Reprodutor multi-fonte de musicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de audio, com card interativo no canal selecionado.",
   "description_en": "Real-time multi-source music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams, with an interactive channel card and visual queue controls.",
   "author": "Balburdia Project",
@@ -95,6 +95,24 @@
         { "value": "720p", "label": "720p (2,5 Mbps - recomendado)", "label_en": "720p (2.5 Mbps - recommended)" },
         { "value": "1080p", "label": "1080p (4 Mbps)", "label_en": "1080p (4 Mbps)" }
       ]
+    },
+    {
+      "key": "enable_audio_tracks",
+      "type": "boolean",
+      "label": "Permitir selecao de faixa de audio do YouTube",
+      "label_en": "Allow YouTube audio track selection",
+      "description": "Desativado por padrao. Quando ativado, permite trocar idioma de audio/dublagem ao vivo pelo card ou via !audio <idioma|default>.",
+      "description_en": "Disabled by default. When enabled, allows live switching between YouTube audio/dub tracks via the player card or !audio <lang|default>.",
+      "default": false
+    },
+    {
+      "key": "enable_subtitles",
+      "type": "boolean",
+      "label": "Permitir legendas do YouTube (no modo video)",
+      "label_en": "Allow YouTube subtitles (video mode)",
+      "description": "Desativado por padrao. Quando ativado com modo video ligado, queima legendas via FFmpeg (libass) e permite trocar ao vivo pelo card ou via !sub / !legenda <idioma|off>. Pode usar mais CPU e sofrer limite 429 do YouTube.",
+      "description_en": "Disabled by default. When enabled with video streaming on, burns subtitles via FFmpeg (libass) and supports live switching via the card or !sub / !legenda <lang|off>. Uses extra CPU and may hit YouTube 429 limits.",
+      "default": false
     },
     {
       "key": "youtube_cookies",

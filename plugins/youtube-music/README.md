@@ -1,4 +1,4 @@
-# Balburdia Music (`youtube-music`) v0.3.1
+# Balburdia Music (`youtube-music`) v0.3.2
 
 Real-time multi-source music and playlist player for Balburdia voice channels, driven by an interactive player card pinned to a configured text channel.
 
@@ -27,6 +27,7 @@ Real-time multi-source music and playlist player for Balburdia voice channels, d
 - Inline Search button (supports text queries and links from all supported sources).
 - Controls: Previous, Play/Pause, Next, Stop, one-click Shuffle (non-toggleable), Repeat (`off` / `track` / `queue`), Volume (`-10%` / `+10%`), optional Video toggle, and paginated queue management (play now, move to top `#1`, move up/down, remove, clear).
 - Full queue manager actions (`queue_list`, `queue_move_top`, `queue_move_to`) power the in-app **Manage Queue** popup with instant search filtering, drag-and-drop reordering, and quick track controls without leaving Balburdia.
+- Optional **YouTube Audio Tracks** and **YouTube Subtitles** (disabled by default): switch audio/dub languages and burned-in subtitles (video mode via FFmpeg `libass`) live from the player card or directly in chat with `!audio <lang|default>` and `!sub <lang|off>` / `!legenda <lang|off>`.
 
 ## Configuration Fields
 
@@ -41,6 +42,8 @@ Real-time multi-source music and playlist player for Balburdia voice channels, d
 | `idle_timeout_seconds` | `number` | `30` | Auto-disconnect timeout when idle or voice room is empty (`5` to `3600`). |
 | `enable_video_streaming` | `boolean` | `false` | Enables hot-plug video streaming toggle for supported YouTube tracks (disabled for direct audio streams). |
 | `video_quality` | `select` | `720p` | Screen video quality (`480p`, `720p`, `1080p`). |
+| `enable_audio_tracks` | `boolean` | `false` | Enables live YouTube audio/dub track selection via card or `!audio <lang\|default>`. |
+| `enable_subtitles` | `boolean` | `false` | Enables live YouTube subtitle burn-in in video mode via card or `!sub` / `!legenda <lang\|off>`. |
 | `youtube_cookies` | `textarea` | `""` | Optional Netscape `cookies.txt` content for age-restricted YouTube tracks or VPS anti-bot checks. |
 
 ## YouTube `cookies.txt` Guide

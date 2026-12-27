@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.3.1"
+	pluginVersion    = "0.3.2"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -140,6 +140,8 @@ type PluginConfig struct {
 	IdleTimeoutSeconds   int    `json:"idle_timeout_seconds"`
 	EnableVideoStreaming bool   `json:"enable_video_streaming"`
 	VideoQuality         string `json:"video_quality"`
+	EnableAudioTracks    bool   `json:"enable_audio_tracks"`
+	EnableSubtitles      bool   `json:"enable_subtitles"`
 	YouTubeCookies       string `json:"youtube_cookies"`
 }
 
@@ -183,10 +185,16 @@ type BotCardPayload struct {
 	Shuffle           bool               `json:"shuffle"`
 	LoopMode          string             `json:"loop_mode"` // "off" | "track" | "queue"
 	Volume            int                `json:"volume"`
-	VideoAllowed      bool               `json:"video_allowed"`
-	VideoEnabled      bool               `json:"video_enabled"`
-	VideoQuality      string             `json:"video_quality,omitempty"`
-	ElapsedSec        int                `json:"elapsed_sec"`
+	VideoAllowed       bool               `json:"video_allowed"`
+	VideoEnabled       bool               `json:"video_enabled"`
+	VideoQuality       string             `json:"video_quality,omitempty"`
+	AudioTracksAllowed bool               `json:"audio_tracks_allowed,omitempty"`
+	SubtitlesAllowed   bool               `json:"subtitles_allowed,omitempty"`
+	SelectedAudioLang  string             `json:"selected_audio_lang,omitempty"`
+	SelectedSubtitleID string             `json:"selected_subtitle_id,omitempty"`
+	AudioTracks        []MediaTrackOption `json:"audio_tracks,omitempty"`
+	SubtitleTracks     []MediaTrackOption `json:"subtitle_tracks,omitempty"`
+	ElapsedSec         int                `json:"elapsed_sec"`
 	DurationSec       int                `json:"duration_sec"`
 	PositionUpdatedAt int64              `json:"position_updated_at,omitempty"`
 	StatusNote        string             `json:"status_note,omitempty"`
@@ -258,6 +266,13 @@ type PlayerEngine struct {
 	videoEnabled     bool
 	statusNote       string
 
+	selectedAudioLang  string
+	selectedSubtitleID string
+	audioTracks        []MediaTrackOption
+	subtitleTracks     []MediaTrackOption
+	mediaCatalogMu     sync.Mutex
+	mediaCatalogCache  map[string]youtubeMediaTrackCatalog
+
 	playbackCancel    context.CancelFunc
 	playbackGen       uint64
 	elapsedSec        int
@@ -308,10 +323,11 @@ func newPlayerEngine() *PlayerEngine {
 		botUserID:   os.Getenv("BALBURDIA_BOT_USER_ID"),
 		dataDir:     dataDir,
 		httpClient:  &http.Client{Timeout: 8 * time.Second, Transport: transport},
-		cfg:         defaultConfig(),
-		loopMode:    "off",
-		volume:      70,
-		queuePage:   1,
+		cfg:               defaultConfig(),
+		loopMode:          "off",
+		volume:            70,
+		queuePage:         1,
+		mediaCatalogCache: make(map[string]youtubeMediaTrackCatalog),
 	}
 	eng.voicePlayer = newVoicePlayer(
 		apiURL,
@@ -393,16 +409,25 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 		normQual, _ := resolveVideoQualityProfile(v)
 		cfg.VideoQuality = normQual
 	}
+	if v, ok := m["enable_audio_tracks"].(bool); ok {
+		cfg.EnableAudioTracks = v
+	}
+	if v, ok := m["enable_subtitles"].(bool); ok {
+		cfg.EnableSubtitles = v
+	}
 	if v, ok := m["youtube_cookies"].(string); ok {
 		cfg.YouTubeCookies = v
 	}
 
 	e.mu.Lock()
 	oldChan := e.cfg.TextChannelID
+	oldAudioAllowed := e.cfg.EnableAudioTracks
+	oldSubsAllowed := e.cfg.EnableSubtitles
 	e.cfg = cfg
 	videoTurnedOffByConfig := false
 	needFallbackRestart := false
 	fallbackSec := 0
+	fallbackNote := ""
 	if !cfg.EnableVideoStreaming && e.videoEnabled {
 		e.videoEnabled = false
 		videoTurnedOffByConfig = true
@@ -410,10 +435,45 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 			fallbackSec = e.snapshotCurrentElapsedLocked()
 			if !e.isPaused {
 				needFallbackRestart = true
+				fallbackNote = "Transmissao de video desativada nas configuracoes - tocando somente audio."
 			} else {
 				e.elapsedSec = fallbackSec
 			}
 		}
+	}
+	if !cfg.EnableAudioTracks && e.selectedAudioLang != "" {
+		e.selectedAudioLang = ""
+		if e.current != nil && e.voiceChannelID != "" {
+			fallbackSec = e.snapshotCurrentElapsedLocked()
+			if !e.isPaused {
+				needFallbackRestart = true
+				if fallbackNote == "" {
+					fallbackNote = "Selecao de faixa de audio desativada nas configuracoes - voltando ao audio padrao."
+				}
+			} else {
+				e.elapsedSec = fallbackSec
+			}
+		}
+	}
+	if !cfg.EnableAudioTracks {
+		e.audioTracks = nil
+	}
+	if !cfg.EnableSubtitles && e.selectedSubtitleID != "" {
+		e.selectedSubtitleID = ""
+		if e.current != nil && e.voiceChannelID != "" && e.cfg.EnableVideoStreaming && e.videoEnabled {
+			fallbackSec = e.snapshotCurrentElapsedLocked()
+			if !e.isPaused {
+				needFallbackRestart = true
+				if fallbackNote == "" {
+					fallbackNote = "Legendas desativadas nas configuracoes - seguindo sem legenda."
+				}
+			} else {
+				e.elapsedSec = fallbackSec
+			}
+		}
+	}
+	if !cfg.EnableSubtitles {
+		e.subtitleTracks = nil
 	}
 	if e.volume == 0 || !e.isPlaying {
 		e.volume = cfg.DefaultVolume
@@ -424,8 +484,15 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 		}
 	}
 	if needFallbackRestart {
-		e.statusNote = "Transmissao de video desativada nas configuracoes - tocando somente audio."
+		e.statusNote = fallbackNote
 		e.startCurrentTrackLocked(fallbackSec)
+	}
+	shouldInspectNow := ((cfg.EnableAudioTracks && !oldAudioAllowed) || (cfg.EnableSubtitles && !oldSubsAllowed)) &&
+		e.current != nil && isYouTubeTarget(e.current.URL)
+	inspectGen := e.playbackGen
+	inspectURL := ""
+	if shouldInspectNow {
+		inspectURL = e.current.URL
 	}
 	curVol := e.volume
 	e.mu.Unlock()
@@ -434,6 +501,9 @@ func (e *PlayerEngine) applyConfigRaw(raw []byte) {
 		if videoTurnedOffByConfig && !needFallbackRestart {
 			go e.voicePlayer.DisableVideoTrack()
 		}
+	}
+	if shouldInspectNow && inspectURL != "" {
+		go e.inspectTrackMediaAsync(context.Background(), inspectGen, inspectURL)
 	}
 
 	if normCookies := normalizeCookiesContent(cfg.YouTubeCookies); normCookies != "" {
@@ -503,29 +573,35 @@ func (e *PlayerEngine) buildCardJSONLocked() string {
 	}
 
 	card := BotCardPayload{
-		PluginID:          e.pluginID,
-		Kind:              "music_player",
-		Title:             "Music Player",
-		Subtitle:          "Entre em um canal de voz e envie o nome ou link (YouTube, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp ou stream direto).",
-		AccentColor:       "#5865f2",
-		VoiceChannelName:  voiceLabel,
-		IsPlaying:         e.isPlaying,
-		IsPaused:          e.isPaused,
-		Shuffle:           e.shuffle,
-		LoopMode:          e.loopMode,
-		Volume:            e.volume,
-		VideoAllowed:      e.cfg.EnableVideoStreaming,
-		VideoEnabled:      e.cfg.EnableVideoStreaming && e.videoEnabled,
-		VideoQuality:      e.cfg.VideoQuality,
-		ElapsedSec:        e.elapsedSec,
-		DurationSec:       durationSec,
-		PositionUpdatedAt: posUpdatedAt,
-		StatusNote:        e.statusNote,
-		NowPlaying:        e.current,
-		Queue:             visibleQueue,
-		QueuePage:         e.queuePage,
-		QueueTotalPages:   totalPages,
-		QueueTotal:        total,
+		PluginID:           e.pluginID,
+		Kind:               "music_player",
+		Title:              "Music Player",
+		Subtitle:           "Entre em um canal de voz e envie o nome ou link (YouTube, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp ou stream direto).",
+		AccentColor:        "#5865f2",
+		VoiceChannelName:   voiceLabel,
+		IsPlaying:          e.isPlaying,
+		IsPaused:           e.isPaused,
+		Shuffle:            e.shuffle,
+		LoopMode:           e.loopMode,
+		Volume:             e.volume,
+		VideoAllowed:       e.cfg.EnableVideoStreaming,
+		VideoEnabled:       e.cfg.EnableVideoStreaming && e.videoEnabled,
+		VideoQuality:       e.cfg.VideoQuality,
+		AudioTracksAllowed: e.cfg.EnableAudioTracks,
+		SubtitlesAllowed:   e.cfg.EnableSubtitles,
+		SelectedAudioLang:  e.selectedAudioLang,
+		SelectedSubtitleID: e.selectedSubtitleID,
+		AudioTracks:        e.audioTracks,
+		SubtitleTracks:     e.subtitleTracks,
+		ElapsedSec:         e.elapsedSec,
+		DurationSec:        durationSec,
+		PositionUpdatedAt:  posUpdatedAt,
+		StatusNote:         e.statusNote,
+		NowPlaying:         e.current,
+		Queue:              visibleQueue,
+		QueuePage:          e.queuePage,
+		QueueTotalPages:    totalPages,
+		QueueTotal:         total,
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
@@ -1330,6 +1406,263 @@ func (e *PlayerEngine) startCurrentTrackLocked(startSec int) {
 	go e.runPlaybackWorker(ctx, gen, track, voiceID, voiceName, vol, startSec, wantVideo, videoQuality)
 }
 
+func (e *PlayerEngine) resetTrackMediaSelectionsLocked() {
+	e.selectedAudioLang = ""
+	e.selectedSubtitleID = ""
+	e.audioTracks = nil
+	e.subtitleTracks = nil
+}
+
+func (e *PlayerEngine) fetchYouTubeMediaCatalog(ctx context.Context, trackURL string) (youtubeMediaTrackCatalog, error) {
+	key := strings.TrimSpace(trackURL)
+	if key == "" || !isYouTubeTarget(key) {
+		return youtubeMediaTrackCatalog{}, fmt.Errorf("faixa nao e do YouTube")
+	}
+
+	e.mediaCatalogMu.Lock()
+	if e.mediaCatalogCache == nil {
+		e.mediaCatalogCache = make(map[string]youtubeMediaTrackCatalog)
+	}
+	if cached, ok := e.mediaCatalogCache[key]; ok && time.Now().Before(cached.ExpiresAt) {
+		e.mediaCatalogMu.Unlock()
+		return cached, nil
+	}
+	e.mediaCatalogMu.Unlock()
+
+	ytdlpPath := e.findYTDLP()
+	if ytdlpPath == "" {
+		return youtubeMediaTrackCatalog{}, fmt.Errorf("yt-dlp nao encontrado no servidor")
+	}
+
+	cookiesPath := e.cookiesFilePath()
+	cookiesActive := hasCookiesFile(cookiesPath)
+	runtimeFlags := detectYTDLPRuntimeFlags(ytdlpPath)
+
+	runInspect := func(extraArgs ...string) ([]byte, error) {
+		inspectCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		args := []string{"--dump-single-json", "--no-playlist", "--no-warnings"}
+		args = append(args, runtimeFlags...)
+		args = append(args, extraArgs...)
+		if cookiesActive {
+			args = append(args, "--cookies", cookiesPath)
+		}
+		args = append(args, key)
+		cmd := exec.CommandContext(inspectCtx, ytdlpPath, args...)
+		return cmd.Output()
+	}
+
+	out, err := runInspect()
+	if err != nil && cookiesActive && ctx.Err() == nil {
+		out, err = runInspect("--extractor-args", "youtube:player_client=web_safari,web,mweb")
+	}
+	if err != nil {
+		return youtubeMediaTrackCatalog{}, err
+	}
+
+	audioOpts, subEntries, parseErr := parseYouTubeMediaTracks(out)
+	if parseErr != nil {
+		return youtubeMediaTrackCatalog{}, parseErr
+	}
+
+	cat := youtubeMediaTrackCatalog{
+		AudioTracks: audioOpts,
+		Subtitles:   subEntries,
+		ExpiresAt:   time.Now().Add(20 * time.Minute),
+	}
+	e.mediaCatalogMu.Lock()
+	e.mediaCatalogCache[key] = cat
+	e.mediaCatalogMu.Unlock()
+	return cat, nil
+}
+
+func (e *PlayerEngine) inspectTrackMediaAsync(ctx context.Context, gen uint64, trackURL string) {
+	e.mu.Lock()
+	allowAudio := e.cfg.EnableAudioTracks
+	allowSubs := e.cfg.EnableSubtitles
+	e.mu.Unlock()
+	if (!allowAudio && !allowSubs) || !isYouTubeTarget(trackURL) {
+		return
+	}
+
+	cat, err := e.fetchYouTubeMediaCatalog(ctx, trackURL)
+	if err != nil || ctx.Err() != nil {
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[youtube-music] [tracks] Falha ao listar faixas de audio/legendas: %v", err)
+		}
+		return
+	}
+
+	subOpts := make([]MediaTrackOption, 0, len(cat.Subtitles))
+	for _, s := range cat.Subtitles {
+		subOpts = append(subOpts, s.Option)
+	}
+
+	updated := false
+	e.mu.Lock()
+	if e.playbackGen == gen && e.current != nil && e.current.URL == trackURL {
+		if e.cfg.EnableAudioTracks {
+			e.audioTracks = cat.AudioTracks
+		} else {
+			e.audioTracks = nil
+		}
+		if e.cfg.EnableSubtitles {
+			e.subtitleTracks = subOpts
+		} else {
+			e.subtitleTracks = nil
+		}
+		updated = true
+	}
+	e.mu.Unlock()
+	if updated {
+		_ = e.syncPlayerMessage()
+	}
+}
+
+func (e *PlayerEngine) applyAudioTrackSelection(rawVal, reqBy string) map[string]interface{} {
+	cleanLang := sanitizeAudioLang(rawVal)
+	e.mu.Lock()
+	if !e.cfg.EnableAudioTracks {
+		e.mu.Unlock()
+		return map[string]interface{}{"ok": false, "error": "Selecao de faixa de audio esta desativada nas configuracoes do plugin."}
+	}
+	if strings.TrimSpace(rawVal) != "" && cleanLang == "" && !strings.EqualFold(rawVal, "default") && !strings.EqualFold(rawVal, "padrao") && !strings.EqualFold(rawVal, "padrão") {
+		e.mu.Unlock()
+		return map[string]interface{}{"ok": false, "error": "Idioma de audio invalido."}
+	}
+	// Resolve short prefix (e.g. "pt", "en", "original") against detected audio tracks
+	if cleanLang != "" && len(e.audioTracks) > 0 {
+		matched := false
+		for _, a := range e.audioTracks {
+			if strings.EqualFold(a.ID, cleanLang) || strings.EqualFold(a.Lang, cleanLang) {
+				cleanLang = a.Lang
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			lowerWant := strings.ToLower(cleanLang)
+			for _, a := range e.audioTracks {
+				if lowerWant == "original" && strings.Contains(strings.ToLower(a.Label), "(original)") {
+					cleanLang = a.Lang
+					break
+				}
+				if strings.HasPrefix(strings.ToLower(a.Lang), lowerWant) {
+					cleanLang = a.Lang
+					break
+				}
+			}
+		}
+	}
+
+	e.selectedAudioLang = cleanLang
+	label := "padrao"
+	if cleanLang != "" {
+		label = formatLanguageLabel(cleanLang)
+		for _, a := range e.audioTracks {
+			if strings.EqualFold(a.Lang, cleanLang) {
+				label = a.Label
+				break
+			}
+		}
+	}
+	e.statusNote = fmt.Sprintf("Faixa de audio alterada para %s (%s)", label, reqBy)
+	log.Printf("[youtube-music] [tracks] Faixa de audio=%q por %s", cleanLang, reqBy)
+	if e.current != nil && e.voiceChannelID != "" {
+		resumeSec := e.snapshotCurrentElapsedLocked()
+		if !e.isPaused {
+			e.startCurrentTrackLocked(resumeSec)
+		} else {
+			e.elapsedSec = resumeSec
+		}
+	}
+	e.mu.Unlock()
+	_ = e.syncPlayerMessage()
+	return map[string]interface{}{"ok": true, "selected_audio_lang": cleanLang}
+}
+
+func (e *PlayerEngine) applySubtitleSelection(rawVal, reqBy string) map[string]interface{} {
+	trimmed := strings.TrimSpace(rawVal)
+	lower := strings.ToLower(trimmed)
+	e.mu.Lock()
+	if !e.cfg.EnableSubtitles {
+		e.mu.Unlock()
+		return map[string]interface{}{"ok": false, "error": "Legendas estao desativadas nas configuracoes do plugin."}
+	}
+
+	subID := trimmed
+	if trimmed == "" || lower == "off" || lower == "none" || lower == "desligar" || lower == "desativar" {
+		subID = ""
+	} else if len(e.subtitleTracks) > 0 && !strings.HasPrefix(trimmed, "manual:") && !strings.HasPrefix(trimmed, "auto:") {
+		// Match manual subtitle first, then auto caption by exact lang or prefix
+		found := ""
+		for _, s := range e.subtitleTracks {
+			if !s.Auto && strings.EqualFold(s.Lang, trimmed) {
+				found = s.ID
+				break
+			}
+		}
+		if found == "" {
+			for _, s := range e.subtitleTracks {
+				if !s.Auto && strings.HasPrefix(strings.ToLower(s.Lang), lower) {
+					found = s.ID
+					break
+				}
+			}
+		}
+		if found == "" {
+			for _, s := range e.subtitleTracks {
+				if s.Auto && strings.EqualFold(s.Lang, trimmed) {
+					found = s.ID
+					break
+				}
+			}
+		}
+		if found == "" {
+			for _, s := range e.subtitleTracks {
+				if s.Auto && strings.HasPrefix(strings.ToLower(s.Lang), lower) {
+					found = s.ID
+					break
+				}
+			}
+		}
+		if found != "" {
+			subID = found
+		}
+	}
+
+	e.selectedSubtitleID = subID
+	videoActive := e.cfg.EnableVideoStreaming && e.videoEnabled
+	if subID == "" {
+		e.statusNote = "Legenda desativada por " + reqBy
+	} else {
+		label := subID
+		for _, s := range e.subtitleTracks {
+			if s.ID == subID {
+				label = s.Label
+				break
+			}
+		}
+		if !videoActive {
+			e.statusNote = fmt.Sprintf("Legenda alterada para %s (%s). Ative o modo video para exibir legendas na tela.", label, reqBy)
+		} else {
+			e.statusNote = fmt.Sprintf("Legenda alterada para %s (%s)", label, reqBy)
+		}
+	}
+	log.Printf("[youtube-music] [tracks] Legenda=%q (video=%v) por %s", subID, videoActive, reqBy)
+	if e.current != nil && e.voiceChannelID != "" && videoActive {
+		resumeSec := e.snapshotCurrentElapsedLocked()
+		if !e.isPaused {
+			e.startCurrentTrackLocked(resumeSec)
+		} else {
+			e.elapsedSec = resumeSec
+		}
+	}
+	e.mu.Unlock()
+	_ = e.syncPlayerMessage()
+	return map[string]interface{}{"ok": true, "selected_subtitle_id": subID}
+}
+
 func (e *PlayerEngine) runPlaybackWorker(
 	ctx context.Context,
 	gen uint64,
@@ -1423,6 +1756,73 @@ func (e *PlayerEngine) runPlaybackWorker(
 		}
 		go e.prefetchNextTrack(gen)
 
+		e.mu.Lock()
+		allowAudio := e.cfg.EnableAudioTracks
+		allowSubs := e.cfg.EnableSubtitles
+		selectedAudio := ""
+		selectedSubID := ""
+		if allowAudio {
+			selectedAudio = e.selectedAudioLang
+		}
+		if allowSubs {
+			selectedSubID = e.selectedSubtitleID
+		}
+		e.mu.Unlock()
+
+		isYTTrack := isYouTubeTarget(track.URL)
+		if isYTTrack && (allowAudio || allowSubs) {
+			go e.inspectTrackMediaAsync(ctx, gen, track.URL)
+		}
+
+		localSubPath := ""
+		subCleanup := func() {}
+		if wantVideo && allowSubs && selectedSubID != "" && isYTTrack {
+			ffmpegBin := findFFmpegBinary()
+			if !ffmpegSupportsSubtitlesFilter(ffmpegBin) {
+				log.Printf("[youtube-music] [tracks] FFmpeg sem suporte ao filtro subtitles (libass) - seguindo sem legenda")
+				e.mu.Lock()
+				if e.playbackGen == gen {
+					e.statusNote = "Legenda indisponivel para este video - seguindo sem legenda."
+				}
+				e.mu.Unlock()
+			} else if cat, catErr := e.fetchYouTubeMediaCatalog(ctx, track.URL); catErr == nil {
+				subURL := ""
+				for _, s := range cat.Subtitles {
+					if s.Option.ID == selectedSubID {
+						subURL = s.URL
+						break
+					}
+				}
+				if subURL != "" {
+					if tmpPath, cleanupFn, dlErr := downloadSubtitleToTempSRT(ctx, subURL, startSec); dlErr == nil {
+						localSubPath = tmpPath
+						subCleanup = cleanupFn
+					} else if ctx.Err() == nil {
+						log.Printf("[youtube-music] [tracks] Falha ao baixar legenda (%v) - seguindo sem legenda", dlErr)
+						e.mu.Lock()
+						if e.playbackGen == gen {
+							e.statusNote = "Legenda indisponivel para este video - seguindo sem legenda."
+						}
+						e.mu.Unlock()
+					}
+				} else {
+					e.mu.Lock()
+					if e.playbackGen == gen {
+						e.statusNote = "Legenda indisponivel para este video - seguindo sem legenda."
+					}
+					e.mu.Unlock()
+				}
+			} else if ctx.Err() == nil {
+				log.Printf("[youtube-music] [tracks] Falha ao buscar catalogo de legendas (%v)", catErr)
+				e.mu.Lock()
+				if e.playbackGen == gen {
+					e.statusNote = "Legenda indisponivel para este video - seguindo sem legenda."
+				}
+				e.mu.Unlock()
+			}
+		}
+		defer subCleanup()
+
 		if wantVideo {
 			if enableErr := e.voicePlayer.EnableVideoTrack(); enableErr != nil {
 				log.Printf("[youtube-music] [stream] Nao foi possivel ativar video na tela (%v) - seguindo somente audio", enableErr)
@@ -1433,10 +1833,12 @@ func (e *PlayerEngine) runPlaybackWorker(
 				}
 				e.mu.Unlock()
 			} else {
-				wroteAny, videoFinished, videoErr := e.voicePlayer.PlayVideoStream(
+				wroteAny, videoFinished, videoErr := e.voicePlayer.PlayVideoStreamWithOptions(
 					ctx,
 					track.URL,
 					videoQuality,
+					selectedAudio,
+					localSubPath,
 					volumePercent,
 					startSec,
 					onProgressSec,
@@ -1466,9 +1868,10 @@ func (e *PlayerEngine) runPlaybackWorker(
 			if ctx.Err() != nil {
 				return
 			}
-			finishedNormally, err = e.voicePlayer.PlayStream(
+			finishedNormally, err = e.voicePlayer.PlayStreamWithAudio(
 				ctx,
 				track.URL,
+				selectedAudio,
 				volumePercent,
 				startSec,
 				isPausedFn,
@@ -1513,11 +1916,13 @@ func (e *PlayerEngine) runPlaybackWorker(
 			nextTr := e.queue[0]
 			e.queue = e.queue[1:]
 			e.current = &nextTr
+			e.resetTrackMediaSelectionsLocked()
 			e.statusNote = "Tocando agora: " + nextTr.Title
 			log.Printf("[youtube-music] [player] Avancando para proxima da fila: %q (%d restante(s))", nextTr.Title, len(e.queue))
 			e.startCurrentTrackLocked(0)
 		} else {
 			e.current = nil
+			e.resetTrackMediaSelectionsLocked()
 			e.isPlaying = false
 			e.isPaused = false
 			e.stopPlaybackLocked()
@@ -1547,6 +1952,7 @@ func (e *PlayerEngine) handleRoomOccupancyChange(botPresent bool, humanCount int
 		e.cancelEmptyRoomTimerLocked()
 		e.stopPlaybackLocked()
 		e.current = nil
+		e.resetTrackMediaSelectionsLocked()
 		e.queue = nil
 		e.history = nil
 		e.isPlaying = false
@@ -1593,6 +1999,7 @@ func (e *PlayerEngine) enqueueTracks(tracks []QueueTrack, voiceChannelID, voiceC
 	}
 	count := len(tracks)
 	if startedNew && e.current != nil {
+		e.resetTrackMediaSelectionsLocked()
 		if count > 1 {
 			e.statusNote = fmt.Sprintf("Playlist carregada (%d faixas). Tocando: %s", count, e.current.Title)
 		} else {
@@ -1649,6 +2056,31 @@ func (e *PlayerEngine) handleChatEvent(ev ChatEventPayload) {
 	reqBy := ev.DisplayName
 	if reqBy == "" {
 		reqBy = ev.Username
+	}
+	lowerPrompt := strings.ToLower(prompt)
+	if lowerPrompt == "!audio" || strings.HasPrefix(lowerPrompt, "!audio ") {
+		arg := strings.TrimSpace(prompt[len("!audio"):])
+		resp := e.applyAudioTrackSelection(arg, reqBy)
+		if errMsg, ok := resp["error"].(string); ok && errMsg != "" {
+			e.mu.Lock()
+			e.statusNote = errMsg
+			e.mu.Unlock()
+			_ = e.syncPlayerMessage()
+		}
+		return
+	}
+	for _, cmd := range []string{"!sub", "!legenda"} {
+		if lowerPrompt == cmd || strings.HasPrefix(lowerPrompt, cmd+" ") {
+			arg := strings.TrimSpace(prompt[len(cmd):])
+			resp := e.applySubtitleSelection(arg, reqBy)
+			if errMsg, ok := resp["error"].(string); ok && errMsg != "" {
+				e.mu.Lock()
+				e.statusNote = errMsg
+				e.mu.Unlock()
+				_ = e.syncPlayerMessage()
+			}
+			return
+		}
 	}
 	log.Printf("[youtube-music] [chat] Pedido de %s (voz=%q): %q", reqBy, ev.VoiceChannelName, prompt)
 	tracks, err := e.resolveTracks(prompt, reqBy, maxPlaylist)
@@ -1859,6 +2291,12 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 		_ = e.syncPlayerMessage()
 		return map[string]interface{}{"ok": true, "video_enabled": nowEnabled}
 
+	case "set_audio":
+		return e.applyAudioTrackSelection(req.Value, reqBy)
+
+	case "set_subtitle":
+		return e.applySubtitleSelection(req.Value, reqBy)
+
 	case "seek":
 		targetSec, parseErr := strconv.Atoi(strings.TrimSpace(req.Value))
 		if parseErr != nil {
@@ -1900,10 +2338,12 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 				nextTr := e.queue[0]
 				e.queue = e.queue[1:]
 				e.current = &nextTr
+				e.resetTrackMediaSelectionsLocked()
 				e.statusNote = "Pulou para: " + nextTr.Title + " (" + reqBy + ")"
 				e.startCurrentTrackLocked(0)
 			} else {
 				e.current = nil
+				e.resetTrackMediaSelectionsLocked()
 				e.isPlaying = false
 				e.isPaused = false
 				e.statusNote = "Fila encerrada (" + reqBy + ")."
@@ -1928,6 +2368,7 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 				e.queue = append([]QueueTrack{*e.current}, e.queue...)
 			}
 			e.current = &prevTr
+			e.resetTrackMediaSelectionsLocked()
 			e.statusNote = "Voltou para: " + prevTr.Title + " (" + reqBy + ")"
 			e.startCurrentTrackLocked(0)
 		}
@@ -1941,6 +2382,7 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 		e.cancelEmptyRoomTimerLocked()
 		e.stopPlaybackLocked()
 		e.current = nil
+		e.resetTrackMediaSelectionsLocked()
 		e.queue = nil
 		e.history = nil
 		e.isPlaying = false
@@ -2023,6 +2465,7 @@ func (e *PlayerEngine) handleInteract(req InteractRequest) map[string]interface{
 			chosen := e.queue[idx]
 			e.queue = append(e.queue[:idx], e.queue[idx+1:]...)
 			e.current = &chosen
+			e.resetTrackMediaSelectionsLocked()
 			if e.voiceChannelID == "" {
 				e.voiceChannelID = req.VoiceChannelID
 				e.voiceChannelName = req.VoiceChannelName

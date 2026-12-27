@@ -276,6 +276,14 @@ func buildYouTubeAVFFmpegArgs(
 	videoURL, audioURL, videoTCPURL, audioTCPURL string,
 	maxHeight, videoBitrate, fps, startSec int,
 ) []string {
+	return buildYouTubeAVFFmpegArgsWithSubtitle(videoURL, audioURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, startSec, "")
+}
+
+func buildYouTubeAVFFmpegArgsWithSubtitle(
+	videoURL, audioURL, videoTCPURL, audioTCPURL string,
+	maxHeight, videoBitrate, fps, startSec int,
+	localSubtitlePath string,
+) []string {
 	if fps <= 0 || fps > 30 {
 		fps = 30
 	}
@@ -283,6 +291,9 @@ func buildYouTubeAVFFmpegArgs(
 	bitrateStr := strconv.Itoa(videoBitrate)
 	bufSizeStr := strconv.Itoa(videoBitrate * 2)
 	vf := fmt.Sprintf("scale=-2:'min(%d,ih)'", maxHeight)
+	if cleanSub := strings.TrimSpace(localSubtitlePath); cleanSub != "" {
+		vf = fmt.Sprintf("scale=-2:'min(%d,ih)',subtitles=filename=%s", maxHeight, escapeFFmpegFilterPath(cleanSub))
+	}
 	af := "aresample=async=1000:first_pts=0"
 
 	appendInputArgs := func(args []string, mediaURL string) []string {
@@ -350,16 +361,17 @@ func buildYouTubeAVFFmpegArgs(
 	return args
 }
 
-func (vp *VoicePlayer) runYTDLPResolveVideo(ctx context.Context, ytdlp, target, cookiesPath string, maxHeight int, extraArgs ...string) (string, string, error) {
+func (vp *VoicePlayer) runYTDLPResolveVideo(ctx context.Context, ytdlp, target, cookiesPath string, maxHeight int, audioLang string, extraArgs ...string) (string, string, error) {
+	selector := buildYTDLPVideoFormatSelectorWithAudio(maxHeight, audioLang)
 	args := []string{
-		"-f", buildYTDLPVideoFormatSelector(maxHeight),
+		"-f", selector,
 		"--no-playlist",
 		"-g",
 		"--no-warnings",
 	}
 	args = append(args, detectYTDLPRuntimeFlags(ytdlp)...)
 	args = append(args, extraArgs...)
-	if hasCookiesFile(cookiesPath) {
+	if isYouTubeTarget(target) && hasCookiesFile(cookiesPath) {
 		args = append(args, "--cookies", cookiesPath)
 	}
 	args = append(args, target)
@@ -394,6 +406,7 @@ func (vp *VoicePlayer) invalidateCachedVideoURL(trackURL string) {
 	if key == "" || vp.cachedVideoTrackURL == key {
 		vp.cachedVideoTrackURL = ""
 		vp.cachedVideoQuality = ""
+		vp.cachedVideoAudioLang = ""
 		vp.cachedVideoURL = ""
 		vp.cachedVideoAudioURL = ""
 		vp.cachedVideoExp = time.Time{}
@@ -401,11 +414,12 @@ func (vp *VoicePlayer) invalidateCachedVideoURL(trackURL string) {
 	vp.mu.Unlock()
 }
 
-func (vp *VoicePlayer) resolveStreamVideoURLsWithCache(ctx context.Context, trackURL, quality string) (string, string, bool, error) {
+func (vp *VoicePlayer) resolveStreamVideoURLsWithCache(ctx context.Context, trackURL, quality, audioLang string) (string, string, bool, error) {
 	normQual, prof := resolveVideoQualityProfile(quality)
+	cleanLang := sanitizeAudioLang(audioLang)
 	key := strings.TrimSpace(trackURL)
 	vp.mu.Lock()
-	if key != "" && vp.cachedVideoTrackURL == key && vp.cachedVideoQuality == normQual && vp.cachedVideoURL != "" && time.Now().Before(vp.cachedVideoExp) {
+	if key != "" && vp.cachedVideoTrackURL == key && vp.cachedVideoQuality == normQual && vp.cachedVideoAudioLang == cleanLang && vp.cachedVideoURL != "" && time.Now().Before(vp.cachedVideoExp) {
 		vURL := vp.cachedVideoURL
 		aURL := vp.cachedVideoAudioURL
 		vp.mu.Unlock()
@@ -414,7 +428,11 @@ func (vp *VoicePlayer) resolveStreamVideoURLsWithCache(ctx context.Context, trac
 	}
 	vp.mu.Unlock()
 
-	log.Printf("[youtube-music] [stream] Resolvendo stream de video (%s) via yt-dlp", normQual)
+	if cleanLang != "" {
+		log.Printf("[youtube-music] [stream] Resolvendo stream de video (%s, audio=%s) via yt-dlp", normQual, cleanLang)
+	} else {
+		log.Printf("[youtube-music] [stream] Resolvendo stream de video (%s) via yt-dlp", normQual)
+	}
 
 	ytdlp := vp.ytdlpPathFn()
 	if ytdlp == "" {
@@ -426,18 +444,21 @@ func (vp *VoicePlayer) resolveStreamVideoURLsWithCache(ctx context.Context, trac
 		target = "ytsearch1:" + target
 	}
 
+	isYT := isYouTubeTarget(target)
 	cookiesPath := vp.cookiesPathFn()
-	cookiesActive := hasCookiesFile(cookiesPath)
+	cookiesActive := isYT && hasCookiesFile(cookiesPath)
 	fallbackClient := "youtube:player_client=android,ios,tv_embedded"
 	if cookiesActive {
 		fallbackClient = "youtube:player_client=web_safari,web,mweb"
 	}
 
 	var videoURL, audioURL string
-	if v1, a1, err := vp.runYTDLPResolveVideo(ctx, ytdlp, target, cookiesPath, prof.MaxHeight); err == nil {
+	if v1, a1, err := vp.runYTDLPResolveVideo(ctx, ytdlp, target, cookiesPath, prof.MaxHeight, cleanLang); err == nil {
 		videoURL, audioURL = v1, a1
+	} else if !isYT {
+		return "", "", false, err
 	} else {
-		if v2, a2, err2 := vp.runYTDLPResolveVideo(ctx, ytdlp, target, cookiesPath, prof.MaxHeight, "--extractor-args", fallbackClient); err2 == nil {
+		if v2, a2, err2 := vp.runYTDLPResolveVideo(ctx, ytdlp, target, cookiesPath, prof.MaxHeight, cleanLang, "--extractor-args", fallbackClient); err2 == nil {
 			videoURL, audioURL = v2, a2
 		} else {
 			combined := err.Error() + " " + err2.Error()
@@ -456,6 +477,7 @@ func (vp *VoicePlayer) resolveStreamVideoURLsWithCache(ctx context.Context, trac
 		vp.mu.Lock()
 		vp.cachedVideoTrackURL = key
 		vp.cachedVideoQuality = normQual
+		vp.cachedVideoAudioLang = cleanLang
 		vp.cachedVideoURL = videoURL
 		vp.cachedVideoAudioURL = audioURL
 		vp.cachedVideoExp = time.Now().Add(20 * time.Minute)
@@ -603,6 +625,15 @@ func (vp *VoicePlayer) PlayVideoStream(
 	volumePercent, startSec int,
 	onProgressSec func(sec int),
 ) (wroteAnyFrame bool, finishedNormally bool, err error) {
+	return vp.PlayVideoStreamWithOptions(ctx, trackURL, quality, "", "", volumePercent, startSec, onProgressSec)
+}
+
+func (vp *VoicePlayer) PlayVideoStreamWithOptions(
+	ctx context.Context,
+	trackURL, quality, audioLang, localSubtitlePath string,
+	volumePercent, startSec int,
+	onProgressSec func(sec int),
+) (wroteAnyFrame bool, finishedNormally bool, err error) {
 	vp.BeginPlaybackEpoch()
 	vp.StopPauseLoop()
 	vp.streamMu.Lock()
@@ -619,12 +650,12 @@ func (vp *VoicePlayer) PlayVideoStream(
 		return false, false, fmt.Errorf("ffmpeg nao encontrado no servidor")
 	}
 
-	videoURL, audioURL, _, err := vp.resolveStreamVideoURLsWithCache(ctx, trackURL, quality)
+	videoURL, audioURL, _, err := vp.resolveStreamVideoURLsWithCache(ctx, trackURL, quality, audioLang)
 	if err != nil {
 		return false, false, err
 	}
 
-	wroteAny, finishedNormally, err := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, startSec, onProgressSec)
+	wroteAny, finishedNormally, err := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, startSec, onProgressSec)
 	if err != nil && !wroteAny && ctx.Err() == nil {
 		log.Printf("[youtube-music] [stream] Falha ao abrir video (%v) - tentando novamente a mesma URL", err)
 		select {
@@ -632,14 +663,14 @@ func (vp *VoicePlayer) PlayVideoStream(
 			return false, false, nil
 		case <-time.After(400 * time.Millisecond):
 		}
-		wroteAny, finishedNormally, err = vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, startSec, onProgressSec)
+		wroteAny, finishedNormally, err = vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, startSec, onProgressSec)
 	}
 	if err != nil && !wroteAny && ctx.Err() == nil {
 		log.Printf("[youtube-music] [stream] Revalidando URLs de video via yt-dlp apos falha inicial (%v)", err)
 		vp.invalidateCachedVideoURL(trackURL)
-		freshV, freshA, _, resolveErr := vp.resolveStreamVideoURLsWithCache(ctx, trackURL, quality)
+		freshV, freshA, _, resolveErr := vp.resolveStreamVideoURLsWithCache(ctx, trackURL, quality, audioLang)
 		if resolveErr == nil && freshV != "" {
-			wroteAnyFresh, finishedFresh, errFresh := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, freshV, freshA, quality, startSec, onProgressSec)
+			wroteAnyFresh, finishedFresh, errFresh := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, freshV, freshA, quality, localSubtitlePath, startSec, onProgressSec)
 			return wroteAny || wroteAnyFresh, finishedFresh, errFresh
 		}
 	}
@@ -648,7 +679,7 @@ func (vp *VoicePlayer) PlayVideoStream(
 
 func (vp *VoicePlayer) playVideoWithResolvedURLsLocked(
 	ctx context.Context,
-	ffmpegPath, videoURL, audioURL, quality string,
+	ffmpegPath, videoURL, audioURL, quality, localSubtitlePath string,
 	startSec int,
 	onProgressSec func(sec int),
 ) (wroteAnyFrame bool, finishedNormally bool, err error) {
@@ -807,7 +838,7 @@ func (vp *VoicePlayer) playVideoWithResolvedURLsLocked(
 		}
 	}()
 
-	ingestArgs := buildYouTubeAVFFmpegArgs(videoURL, audioURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, startSec)
+	ingestArgs := buildYouTubeAVFFmpegArgsWithSubtitle(videoURL, audioURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, startSec, localSubtitlePath)
 
 	opusEncArgs := []string{
 		"-hide_banner",
