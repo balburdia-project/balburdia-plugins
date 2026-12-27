@@ -8,7 +8,7 @@ Official plugin repository and Marketplace catalog for Balburdia.
 
 | Plugin | ID | Version | Description |
 | :--- | :--- | :--- | :--- |
-| **[Balburdia Music](plugins/youtube-music/README.md)** | `youtube-music` | `0.3.3` | Multi-source real-time music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams / online radio. Includes one-click shuffle, move-to-top (`#1`), full queue management, and optional live audio track & subtitle switching. |
+| **[Balburdia Music](plugins/youtube-music/README.md)** | `youtube-music` | `0.3.4` | Multi-source real-time music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams / online radio. Includes one-click shuffle, move-to-top (`#1`), full queue management, and optional live audio track & subtitle switching. |
 | **Balburdia Watch** | `balburdia-watch` | `0.1.13` | Independent unofficial watch-party plugin for streaming movies and series from your own Jellyfin server to the voice room screen. |
 
 ## Repository Structure

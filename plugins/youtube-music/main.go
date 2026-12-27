@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.3.3"
+	pluginVersion    = "0.3.4"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -527,7 +527,7 @@ func formatDuration(sec int) string {
 }
 
 func (e *PlayerEngine) buildCardJSONLocked() string {
-	const pageSize = 8
+	const pageSize = 5
 	total := len(e.queue)
 	totalPages := 1
 	if total > 0 {
