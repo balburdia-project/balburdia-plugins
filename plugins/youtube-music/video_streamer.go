@@ -276,13 +276,13 @@ func buildYouTubeAVFFmpegArgs(
 	videoURL, audioURL, videoTCPURL, audioTCPURL string,
 	maxHeight, videoBitrate, fps, startSec int,
 ) []string {
-	return buildYouTubeAVFFmpegArgsWithSubtitle(videoURL, audioURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, startSec, "")
+	return buildYouTubeAVFFmpegArgsWithSubtitle(videoURL, audioURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, startSec, "", "")
 }
 
 func buildYouTubeAVFFmpegArgsWithSubtitle(
 	videoURL, audioURL, videoTCPURL, audioTCPURL string,
 	maxHeight, videoBitrate, fps, startSec int,
-	localSubtitlePath string,
+	localSubtitlePath, fontsDir string,
 ) []string {
 	if fps <= 0 || fps > 30 {
 		fps = 30
@@ -292,7 +292,13 @@ func buildYouTubeAVFFmpegArgsWithSubtitle(
 	bufSizeStr := strconv.Itoa(videoBitrate * 2)
 	vf := fmt.Sprintf("scale=-2:'min(%d,ih)'", maxHeight)
 	if cleanSub := strings.TrimSpace(localSubtitlePath); cleanSub != "" {
-		vf = fmt.Sprintf("scale=-2:'min(%d,ih)',subtitles=filename=%s", maxHeight, escapeFFmpegFilterPath(cleanSub))
+		subFilter := fmt.Sprintf("subtitles=filename=%s:charenc=UTF-8", escapeFFmpegFilterPath(cleanSub))
+		if cleanFonts := strings.TrimSpace(fontsDir); cleanFonts != "" {
+			subFilter += fmt.Sprintf(":fontsdir=%s:force_style='FontName=Go,Bold=1,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=22'", escapeFFmpegFilterPath(cleanFonts))
+		} else {
+			subFilter += ":force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=22'"
+		}
+		vf = fmt.Sprintf("scale=-2:'min(%d,ih)',setpts=PTS-STARTPTS,%s", maxHeight, subFilter)
 	}
 	af := "aresample=async=1000:first_pts=0"
 
@@ -625,12 +631,12 @@ func (vp *VoicePlayer) PlayVideoStream(
 	volumePercent, startSec int,
 	onProgressSec func(sec int),
 ) (wroteAnyFrame bool, finishedNormally bool, err error) {
-	return vp.PlayVideoStreamWithOptions(ctx, trackURL, quality, "", "", volumePercent, startSec, onProgressSec)
+	return vp.PlayVideoStreamWithOptions(ctx, trackURL, quality, "", "", "", volumePercent, startSec, onProgressSec)
 }
 
 func (vp *VoicePlayer) PlayVideoStreamWithOptions(
 	ctx context.Context,
-	trackURL, quality, audioLang, localSubtitlePath string,
+	trackURL, quality, audioLang, localSubtitlePath, fontsDir string,
 	volumePercent, startSec int,
 	onProgressSec func(sec int),
 ) (wroteAnyFrame bool, finishedNormally bool, err error) {
@@ -655,7 +661,7 @@ func (vp *VoicePlayer) PlayVideoStreamWithOptions(
 		return false, false, err
 	}
 
-	wroteAny, finishedNormally, err := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, startSec, onProgressSec)
+	wroteAny, finishedNormally, err := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, fontsDir, startSec, onProgressSec)
 	if err != nil && !wroteAny && ctx.Err() == nil {
 		log.Printf("[youtube-music] [stream] Falha ao abrir video (%v) - tentando novamente a mesma URL", err)
 		select {
@@ -663,14 +669,14 @@ func (vp *VoicePlayer) PlayVideoStreamWithOptions(
 			return false, false, nil
 		case <-time.After(400 * time.Millisecond):
 		}
-		wroteAny, finishedNormally, err = vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, startSec, onProgressSec)
+		wroteAny, finishedNormally, err = vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, fontsDir, startSec, onProgressSec)
 	}
 	if err != nil && !wroteAny && ctx.Err() == nil {
 		log.Printf("[youtube-music] [stream] Revalidando URLs de video via yt-dlp apos falha inicial (%v)", err)
 		vp.invalidateCachedVideoURL(trackURL)
 		freshV, freshA, _, resolveErr := vp.resolveStreamVideoURLsWithCache(ctx, trackURL, quality, audioLang)
 		if resolveErr == nil && freshV != "" {
-			wroteAnyFresh, finishedFresh, errFresh := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, freshV, freshA, quality, localSubtitlePath, startSec, onProgressSec)
+			wroteAnyFresh, finishedFresh, errFresh := vp.playVideoWithResolvedURLsLocked(ctx, ffmpegPath, freshV, freshA, quality, localSubtitlePath, fontsDir, startSec, onProgressSec)
 			return wroteAny || wroteAnyFresh, finishedFresh, errFresh
 		}
 	}
@@ -679,7 +685,7 @@ func (vp *VoicePlayer) PlayVideoStreamWithOptions(
 
 func (vp *VoicePlayer) playVideoWithResolvedURLsLocked(
 	ctx context.Context,
-	ffmpegPath, videoURL, audioURL, quality, localSubtitlePath string,
+	ffmpegPath, videoURL, audioURL, quality, localSubtitlePath, fontsDir string,
 	startSec int,
 	onProgressSec func(sec int),
 ) (wroteAnyFrame bool, finishedNormally bool, err error) {
@@ -838,7 +844,7 @@ func (vp *VoicePlayer) playVideoWithResolvedURLsLocked(
 		}
 	}()
 
-	ingestArgs := buildYouTubeAVFFmpegArgsWithSubtitle(videoURL, audioURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, startSec, localSubtitlePath)
+	ingestArgs := buildYouTubeAVFFmpegArgsWithSubtitle(videoURL, audioURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, startSec, localSubtitlePath, fontsDir)
 
 	opusEncArgs := []string{
 		"-hide_banner",

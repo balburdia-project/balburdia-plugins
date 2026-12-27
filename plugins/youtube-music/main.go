@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	pluginVersion    = "0.3.2"
+	pluginVersion    = "0.3.3"
 	ageRestrictedMsg = "Este video tem restricao de idade no YouTube. Configure o cookies.txt de uma conta +18 nas configuracoes do plugin."
 )
 
@@ -1775,6 +1775,7 @@ func (e *PlayerEngine) runPlaybackWorker(
 		}
 
 		localSubPath := ""
+		fontsDir := ""
 		subCleanup := func() {}
 		if wantVideo && allowSubs && selectedSubID != "" && isYTTrack {
 			ffmpegBin := findFFmpegBinary()
@@ -1794,9 +1795,15 @@ func (e *PlayerEngine) runPlaybackWorker(
 					}
 				}
 				if subURL != "" {
-					if tmpPath, cleanupFn, dlErr := downloadSubtitleToTempSRT(ctx, subURL, startSec); dlErr == nil {
+					if tmpPath, cueCount, cleanupFn, dlErr := downloadSubtitleToTempSRT(ctx, subURL, startSec); dlErr == nil {
 						localSubPath = tmpPath
 						subCleanup = cleanupFn
+						if fDir, fErr := ensureEmbeddedSubtitleFontsDir(e.dataDir); fErr == nil {
+							fontsDir = fDir
+						} else {
+							log.Printf("[youtube-music] [tracks] Aviso ao extrair fontes embutidas: %v", fErr)
+						}
+						log.Printf("[youtube-music] [tracks] Legenda preparada (%d blocos, inicio=%ds, fontsdir=%q)", cueCount, startSec, fontsDir)
 					} else if ctx.Err() == nil {
 						log.Printf("[youtube-music] [tracks] Falha ao baixar legenda (%v) - seguindo sem legenda", dlErr)
 						e.mu.Lock()
@@ -1806,6 +1813,7 @@ func (e *PlayerEngine) runPlaybackWorker(
 						e.mu.Unlock()
 					}
 				} else {
+					log.Printf("[youtube-music] [tracks] Legenda %q nao encontrada no catalogo do video", selectedSubID)
 					e.mu.Lock()
 					if e.playbackGen == gen {
 						e.statusNote = "Legenda indisponivel para este video - seguindo sem legenda."
@@ -1839,6 +1847,7 @@ func (e *PlayerEngine) runPlaybackWorker(
 					videoQuality,
 					selectedAudio,
 					localSubPath,
+					fontsDir,
 					volumePercent,
 					startSec,
 					onProgressSec,

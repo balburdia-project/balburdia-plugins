@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/image/font/gofont/gobold"
+	"golang.org/x/image/font/gofont/goregular"
 )
 
 const maxSubtitleBody = 4 << 20 // 4 MiB
@@ -391,9 +394,42 @@ func cleanCueLine(line string) string {
 	return strings.TrimSpace(s)
 }
 
+func ensureEmbeddedSubtitleFontsDir(dataDir string) (string, error) {
+	base := strings.TrimSpace(dataDir)
+	if base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "fonts")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	fonts := []struct {
+		name string
+		data []byte
+	}{
+		{"Go-Regular.ttf", goregular.TTF},
+		{"Go-Bold.ttf", gobold.TTF},
+	}
+	for _, f := range fonts {
+		target := filepath.Join(dir, f.name)
+		if info, err := os.Stat(target); err == nil && !info.IsDir() && info.Size() == int64(len(f.data)) {
+			continue
+		}
+		if err := os.WriteFile(target, f.data, 0644); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
 func convertAndShiftVTTToSRT(raw []byte, startSec int) ([]byte, bool) {
+	data, count := convertAndShiftVTTToSRTWithCount(raw, startSec)
+	return data, count > 0
+}
+
+func convertAndShiftVTTToSRTWithCount(raw []byte, startSec int) ([]byte, int) {
 	if len(raw) == 0 {
-		return nil, false
+		return nil, 0
 	}
 	// Strip UTF-8 BOM
 	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
@@ -476,9 +512,9 @@ func convertAndShiftVTTToSRT(raw []byte, startSec int) ([]byte, bool) {
 	}
 
 	if cueIdx == 0 {
-		return nil, false
+		return nil, 0
 	}
-	return out.Bytes(), true
+	return out.Bytes(), cueIdx
 }
 
 func escapeFFmpegFilterPath(p string) string {
@@ -526,49 +562,49 @@ func ffmpegSupportsSubtitlesFilter(ffmpegPath string) bool {
 	return supported
 }
 
-func downloadSubtitleToTempSRT(ctx context.Context, subURL string, startSec int) (string, func(), error) {
+func downloadSubtitleToTempSRT(ctx context.Context, subURL string, startSec int) (string, int, func(), error) {
 	noop := func() {}
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, subURL, nil)
 	if err != nil {
-		return "", noop, err
+		return "", 0, noop, err
 	}
 	req.Header.Set("User-Agent", sourceUserAgent)
 
 	resp, err := sourceHTTPClient.Do(req)
 	if err != nil {
-		return "", noop, err
+		return "", 0, noop, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", noop, fmt.Errorf("HTTP %d ao baixar legenda", resp.StatusCode)
+		return "", 0, noop, fmt.Errorf("HTTP %d ao baixar legenda", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBody))
 	if err != nil {
-		return "", noop, err
+		return "", 0, noop, err
 	}
 
-	converted, hasEvents := convertAndShiftVTTToSRT(raw, startSec)
-	if !hasEvents {
-		return "", noop, fmt.Errorf("legenda vazia ou sem eventos apos %ds", startSec)
+	converted, cueCount := convertAndShiftVTTToSRTWithCount(raw, startSec)
+	if cueCount == 0 {
+		return "", 0, noop, fmt.Errorf("legenda vazia ou sem eventos apos %ds", startSec)
 	}
 
 	tmpFile, err := os.CreateTemp("", "bm-sub-*.srt")
 	if err != nil {
-		return "", noop, err
+		return "", 0, noop, err
 	}
 	tmpPath := tmpFile.Name()
 	if _, err := tmpFile.Write(converted); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
-		return "", noop, err
+		return "", 0, noop, err
 	}
 	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", noop, err
+		return "", 0, noop, err
 	}
 
-	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+	return tmpPath, cueCount, func() { _ = os.Remove(tmpPath) }, nil
 }

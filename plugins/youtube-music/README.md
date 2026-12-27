@@ -1,4 +1,4 @@
-# Balburdia Music (`youtube-music`) v0.3.2
+# Balburdia Music (`youtube-music`) v0.3.3
 
 Real-time multi-source music and playlist player for Balburdia voice channels, driven by an interactive player card pinned to a configured text channel.
 

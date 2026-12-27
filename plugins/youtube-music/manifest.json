@@ -1,7 +1,7 @@
 {
   "id": "youtube-music",
   "name": "Balburdia Music",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Reprodutor multi-fonte de musicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de audio, com card interativo no canal selecionado.",
   "description_en": "Real-time multi-source music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams, with an interactive channel card and visual queue controls.",
   "author": "Balburdia Project",

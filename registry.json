@@ -1,11 +1,11 @@
 {
   "version": 1,
-  "updated_at": "2026-12-27T08:00:00Z",
+  "updated_at": "2026-12-27T08:10:00Z",
   "plugins": [
     {
       "id": "youtube-music",
       "name": "Balburdia Music",
-      "version": "0.3.2",
+      "version": "0.3.3",
       "description": "Reprodutor multi-fonte de musicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de audio, com card interativo no canal selecionado.",
       "description_en": "Real-time multi-source music and playlist player supporting YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp, and direct audio streams, with an interactive channel card and visual queue controls.",
       "author": "Balburdia Project",
@@ -17,15 +17,15 @@
       "binary_name": "youtube-music",
       "download_urls": {
         "linux_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.3.2/youtube-music-linux-amd64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.3.3/youtube-music-linux-amd64.tar.gz",
           "sha256": ""
         },
         "linux_arm64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.3.2/youtube-music-linux-arm64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.3.3/youtube-music-linux-arm64.tar.gz",
           "sha256": ""
         },
         "windows_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.3.2/youtube-music-windows-amd64.zip",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/youtube-music-v0.3.3/youtube-music-windows-amd64.zip",
           "sha256": ""
         }
       },

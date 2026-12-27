@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -86,12 +88,32 @@ func TestFFmpegSubtitlePathAndFormatSelectors(t *testing.T) {
 	}
 
 	argsPlain := buildYouTubeAVFFmpegArgs("https://v", "https://a", "tcp://1", "tcp://2", 720, 2500000, 30, 0)
-	argsSub := buildYouTubeAVFFmpegArgsWithSubtitle("https://v", "https://a", "tcp://1", "tcp://2", 720, 2500000, 30, 0, "/tmp/bm-sub-1.srt")
+	argsSub := buildYouTubeAVFFmpegArgsWithSubtitle("https://v", "https://a", "tcp://1", "tcp://2", 720, 2500000, 30, 0, "/tmp/bm-sub-1.srt", "/tmp/bm-fonts")
 	if strings.Contains(strings.Join(argsPlain, " "), "subtitles=filename=") {
 		t.Fatal("plain args must not contain subtitles filter")
 	}
-	if !strings.Contains(strings.Join(argsSub, " "), "subtitles=filename='/tmp/bm-sub-1.srt'") {
-		t.Fatalf("subtitle args missing subtitles filter: %v", argsSub)
+	subJoined := strings.Join(argsSub, " ")
+	for _, want := range []string{
+		"setpts=PTS-STARTPTS",
+		"subtitles=filename='/tmp/bm-sub-1.srt'",
+		"charenc=UTF-8",
+		"fontsdir='/tmp/bm-fonts'",
+		"force_style='FontName=Go,Bold=1,",
+	} {
+		if !strings.Contains(subJoined, want) {
+			t.Fatalf("subtitle args missing %q: %s", want, subJoined)
+		}
+	}
+
+	fontsDir, err := ensureEmbeddedSubtitleFontsDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("ensureEmbeddedSubtitleFontsDir error: %v", err)
+	}
+	for _, name := range []string{"Go-Regular.ttf", "Go-Bold.ttf"} {
+		info, statErr := os.Stat(filepath.Join(fontsDir, name))
+		if statErr != nil || info.Size() == 0 {
+			t.Fatalf("expected non-empty embedded font %s, err=%v", name, statErr)
+		}
 	}
 
 	if got := buildYTDLPAudioFormatSelector(""); got != "bestaudio[ext=webm]/bestaudio/best" {
