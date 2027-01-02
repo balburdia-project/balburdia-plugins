@@ -827,5 +827,86 @@ func TestKeepaliveSkippedWhenNoCachedIDR(t *testing.T) {
 	}
 }
 
+func TestJellyfinPickRandomCatalogItem(t *testing.T) {
+	var seenSort, seenParent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/Users":
+			_, _ = w.Write([]byte(`[{"Id":"u1","Name":"Admin","Policy":{"IsAdministrator":true}}]`))
+		case r.URL.Path == "/Users/u1/Items":
+			seenSort = r.URL.Query().Get("SortBy")
+			seenParent = r.URL.Query().Get("ParentId")
+			_, _ = w.Write([]byte(`{
+				"Items": [
+					{"Id":"mov1","Name":"Excluded Movie","Type":"Movie","ProductionYear":2020,"Overview":"old"},
+					{"Id":"ser2","Name":"Picked Series","Type":"Series","ProductionYear":2024,"Overview":"sinopse"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewJellyfinClient()
+	client.Configure(srv.URL, "key", "")
+	item, err := client.PickRandomCatalogItem(context.Background(), "lib123", "mov1")
+	if err != nil {
+		t.Fatalf("PickRandomCatalogItem failed: %v", err)
+	}
+	if seenSort != "Random" {
+		t.Fatalf("expected SortBy=Random, got %q", seenSort)
+	}
+	if seenParent != "lib123" {
+		t.Fatalf("expected ParentId=lib123, got %q", seenParent)
+	}
+	if item.ItemID != "ser2" || item.Kind != "Series" || item.Overview != "sinopse" {
+		t.Fatalf("expected ser2 (excluding mov1), got %+v", item)
+	}
+}
+
+func TestJellyfinResolveFirstEpisodeSkipsSpecials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Users":
+			_, _ = w.Write([]byte(`[{"Id":"u1","Name":"Admin","Policy":{"IsAdministrator":true}}]`))
+		case "/Shows/ser1/Seasons":
+			_, _ = w.Write([]byte(`{
+				"Items": [
+					{"Id":"season0","Name":"Specials","IndexNumber":0},
+					{"Id":"season2","Name":"Season 2","IndexNumber":2},
+					{"Id":"season1","Name":"Season 1","IndexNumber":1}
+				]
+			}`))
+		case "/Shows/ser1/Episodes":
+			if r.URL.Query().Get("seasonId") != "season1" {
+				t.Errorf("expected seasonId=season1, got %q", r.URL.Query().Get("seasonId"))
+			}
+			_, _ = w.Write([]byte(`{
+				"Items": [
+					{"Id":"ep1","Name":"Pilot","SeriesId":"ser1","SeasonId":"season1","ParentIndexNumber":1,"IndexNumber":1,"Overview":"first ep"},
+					{"Id":"ep2","Name":"Second","SeriesId":"ser1","SeasonId":"season1","ParentIndexNumber":1,"IndexNumber":2,"Overview":"second ep"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewJellyfinClient()
+	client.Configure(srv.URL, "key", "")
+	first, rest, err := client.ResolveFirstEpisodeOfSeries(context.Background(), "ser1")
+	if err != nil {
+		t.Fatalf("ResolveFirstEpisodeOfSeries failed: %v", err)
+	}
+	if first.ItemID != "ep1" || first.EpisodeCode != "S01E01" || first.Overview != "first ep" {
+		t.Fatalf("unexpected first episode: %+v", first)
+	}
+	if len(rest) != 1 || rest[0].ItemID != "ep2" {
+		t.Fatalf("unexpected remaining episodes: %+v", rest)
+	}
+}
+
 
 

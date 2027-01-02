@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.13"
+const pluginVersion = "0.1.14"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -53,6 +53,7 @@ type WatchQueueTrack struct {
 	DurationSec     int                 `json:"duration_sec"`
 	DurationLabel   string              `json:"duration_label"`
 	Thumbnail       string              `json:"thumbnail,omitempty"`
+	Overview        string              `json:"overview,omitempty"`
 	RequestedBy     string              `json:"requested_by,omitempty"`
 	MediaSourceID   string              `json:"media_source_id,omitempty"`
 	AudioStreams    []WatchStreamOption `json:"audio_streams,omitempty"`
@@ -67,6 +68,7 @@ type WatchCardQueueItem struct {
 	Kind          string `json:"kind,omitempty"`
 	DurationLabel string `json:"duration_label,omitempty"`
 	Thumbnail     string `json:"thumbnail,omitempty"`
+	Overview      string `json:"overview,omitempty"`
 	RequestedBy   string `json:"requested_by,omitempty"`
 }
 
@@ -79,6 +81,7 @@ type WatchCardNowPlaying struct {
 	DurationSec   int    `json:"duration_sec"`
 	DurationLabel string `json:"duration_label,omitempty"`
 	Thumbnail     string `json:"thumbnail,omitempty"`
+	Overview      string `json:"overview,omitempty"`
 	RequestedBy   string `json:"requested_by,omitempty"`
 }
 
@@ -377,6 +380,7 @@ func (e *WatchEngine) buildCardJSON() string {
 			Kind:          tr.Kind,
 			DurationLabel: tr.DurationLabel,
 			Thumbnail:     tr.Thumbnail,
+			Overview:      tr.Overview,
 			RequestedBy:   tr.RequestedBy,
 		})
 	}
@@ -397,6 +401,7 @@ func (e *WatchEngine) buildCardJSON() string {
 			DurationSec:   e.current.DurationSec,
 			DurationLabel: e.current.DurationLabel,
 			Thumbnail:     e.current.Thumbnail,
+			Overview:      e.current.Overview,
 			RequestedBy:   e.current.RequestedBy,
 		}
 	}
@@ -1010,6 +1015,7 @@ func metaToQueueTrack(meta WatchItemPlaybackMeta, requestedBy string) WatchQueue
 		DurationSec:     meta.DurationSec,
 		DurationLabel:   meta.DurationLabel,
 		Thumbnail:       meta.Thumbnail,
+		Overview:        meta.Overview,
 		RequestedBy:     requestedBy,
 		MediaSourceID:   meta.MediaSourceID,
 		AudioStreams:    meta.AudioStreams,
@@ -1266,7 +1272,7 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 	if !isQueuePaging && curVoiceID != "" && req.VoiceChannelID != curVoiceID && !req.IsAdmin {
 		return map[string]interface{}{"ok": false, "error": "Entre no mesmo canal de voz do bot para controlar o player."}
 	}
-	if (req.Action == "play_item" || req.Action == "enqueue_item" || req.Action == "enqueue_season") && curVoiceID != "" && req.VoiceChannelID != curVoiceID {
+	if (req.Action == "play_item" || req.Action == "enqueue_item" || req.Action == "enqueue_season" || req.Action == "play_random") && curVoiceID != "" && req.VoiceChannelID != curVoiceID {
 		return map[string]interface{}{"ok": false, "error": "O bot ja esta tocando em outra sala de voz."}
 	}
 
@@ -1279,6 +1285,115 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 	}
 
 	switch req.Action {
+	case "play_random":
+		if err := e.ensureJellyfinConfigured(); err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}
+		}
+
+		libraryID := ""
+		rawVal := strings.TrimSpace(req.Value)
+		if rawVal != "" {
+			if strings.HasPrefix(rawVal, "{") {
+				var p struct {
+					LibraryID string `json:"library_id"`
+				}
+				if json.Unmarshal([]byte(rawVal), &p) == nil {
+					libraryID = strings.TrimSpace(p.LibraryID)
+				}
+			} else {
+				libraryID = rawVal
+			}
+		}
+
+		e.mu.Lock()
+		excludeID := ""
+		if e.current != nil {
+			if e.current.SeriesID != "" {
+				excludeID = e.current.SeriesID
+			} else {
+				excludeID = e.current.ItemID
+			}
+		}
+		e.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		chosen, err := e.jf.PickRandomCatalogItem(ctx, libraryID, excludeID)
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}
+		}
+
+		var tr WatchQueueTrack
+		var following []WatchQueueTrack
+
+		if strings.EqualFold(chosen.Kind, "Series") {
+			firstEp, restEps, rErr := e.jf.ResolveFirstEpisodeOfSeries(ctx, chosen.ItemID)
+			if rErr != nil {
+				return map[string]interface{}{"ok": false, "error": rErr.Error()}
+			}
+			meta, mErr := e.jf.GetItemPlaybackMeta(ctx, firstEp.ItemID)
+			if mErr != nil {
+				return map[string]interface{}{"ok": false, "error": mErr.Error()}
+			}
+			if strings.TrimSpace(meta.Overview) == "" {
+				if strings.TrimSpace(firstEp.Overview) != "" {
+					meta.Overview = strings.TrimSpace(firstEp.Overview)
+				} else {
+					meta.Overview = strings.TrimSpace(chosen.Overview)
+				}
+			}
+			tr = metaToQueueTrack(meta, reqBy)
+			for _, ep := range restEps {
+				ov := strings.TrimSpace(ep.Overview)
+				if ov == "" {
+					ov = strings.TrimSpace(chosen.Overview)
+				}
+				following = append(following, WatchQueueTrack{
+					ItemID:        ep.ItemID,
+					SeriesID:      ep.SeriesID,
+					SeasonID:      ep.SeasonID,
+					Title:         ep.Title,
+					Subtitle:      ep.EpisodeCode,
+					Kind:          "Episode",
+					DurationSec:   ep.DurationSec,
+					DurationLabel: ep.DurationLabel,
+					Thumbnail:     ep.Thumbnail,
+					Overview:      ov,
+					RequestedBy:   reqBy,
+				})
+			}
+		} else {
+			meta, mErr := e.jf.GetItemPlaybackMeta(ctx, chosen.ItemID)
+			if mErr != nil {
+				return map[string]interface{}{"ok": false, "error": mErr.Error()}
+			}
+			if strings.TrimSpace(meta.Overview) == "" {
+				meta.Overview = strings.TrimSpace(chosen.Overview)
+			}
+			tr = metaToQueueTrack(meta, reqBy)
+		}
+
+		e.mu.Lock()
+		e.cancelIdleTimerLocked()
+		e.cancelEmptyRoomTimerLocked()
+		e.voiceChannelID = req.VoiceChannelID
+		if req.VoiceChannelName != "" {
+			e.voiceChannelName = req.VoiceChannelName
+		}
+		if e.current != nil {
+			e.history = append(e.history, *e.current)
+		}
+		e.current = &tr
+		if len(following) > 0 {
+			e.queue = append(following, e.queue...)
+		}
+		e.statusNote = "Aleatório: " + tr.Title
+		e.startCurrentTrackLocked(0, false)
+		e.mu.Unlock()
+		_ = e.syncPlayerMessage()
+		return map[string]interface{}{"ok": true, "title": tr.Title, "kind": chosen.Kind}
+
 	case "play_item", "enqueue_item":
 		if err := e.ensureJellyfinConfigured(); err != nil {
 			return map[string]interface{}{"ok": false, "error": err.Error()}
@@ -1313,6 +1428,7 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 							DurationSec:   ep.DurationSec,
 							DurationLabel: ep.DurationLabel,
 							Thumbnail:     ep.Thumbnail,
+							Overview:      ep.Overview,
 							RequestedBy:   reqBy,
 						})
 					}
@@ -1382,6 +1498,7 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 					DurationSec:   ep.DurationSec,
 					DurationLabel: ep.DurationLabel,
 					Thumbnail:     ep.Thumbnail,
+					Overview:      ep.Overview,
 					RequestedBy:   reqBy,
 				})
 			}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -85,6 +86,7 @@ type WatchEpisodeItem struct {
 	DurationSec   int    `json:"duration_sec"`
 	DurationLabel string `json:"duration_label,omitempty"`
 	Thumbnail     string `json:"thumbnail,omitempty"`
+	Overview      string `json:"overview,omitempty"`
 }
 
 type WatchItemPlaybackMeta struct {
@@ -98,6 +100,7 @@ type WatchItemPlaybackMeta struct {
 	DurationSec     int
 	DurationLabel   string
 	Thumbnail       string
+	Overview        string
 	MediaSourceID   string
 	AudioStreams    []WatchStreamOption
 	SubtitleStreams []WatchStreamOption
@@ -609,6 +612,119 @@ func (c *JellyfinClient) SearchCatalogPage(ctx context.Context, query, libraryID
 	return res, nil
 }
 
+// PickRandomCatalogItem picks a random Movie or Series from Jellyfin (optionally scoped to a library).
+// When more than one item is returned, it avoids repeating excludeItemID.
+func (c *JellyfinClient) PickRandomCatalogItem(ctx context.Context, libraryID, excludeItemID string) (WatchCatalogItem, error) {
+	userID, err := c.ResolveUserID(ctx)
+	if err != nil {
+		return WatchCatalogItem{}, err
+	}
+
+	q := url.Values{}
+	q.Set("IncludeItemTypes", "Movie,Series")
+	q.Set("Recursive", "true")
+	q.Set("SortBy", "Random")
+	q.Set("Limit", "10")
+	q.Set("Fields", "ProductionYear,RunTimeTicks,Overview")
+	if cleanLib := strings.TrimSpace(libraryID); cleanLib != "" && isValidJellyfinItemID(cleanLib) {
+		q.Set("ParentId", cleanLib)
+	}
+
+	var resp struct {
+		Items []struct {
+			ID             string `json:"Id"`
+			Name           string `json:"Name"`
+			Type           string `json:"Type"`
+			ProductionYear int    `json:"ProductionYear"`
+			RunTimeTicks   int64  `json:"RunTimeTicks"`
+			Overview       string `json:"Overview"`
+		} `json:"Items"`
+	}
+	reqPath := fmt.Sprintf("/Users/%s/Items?%s", url.PathEscape(userID), q.Encode())
+	if err := c.doJSON(ctx, http.MethodGet, reqPath, &resp); err != nil {
+		return WatchCatalogItem{}, err
+	}
+	if len(resp.Items) == 0 {
+		return WatchCatalogItem{}, fmt.Errorf("nenhum titulo encontrado no catalogo do Jellyfin")
+	}
+
+	candidates := make([]WatchCatalogItem, 0, len(resp.Items))
+	exclude := strings.TrimSpace(excludeItemID)
+	for _, it := range resp.Items {
+		kind := "Movie"
+		if strings.EqualFold(it.Type, "Series") {
+			kind = "Series"
+		}
+		durSec := ticksToSec(it.RunTimeTicks)
+		candidates = append(candidates, WatchCatalogItem{
+			ItemID:        it.ID,
+			Title:         it.Name,
+			Kind:          kind,
+			Year:          it.ProductionYear,
+			DurationLabel: formatWatchDuration(durSec),
+			Thumbnail:     c.BuildPosterURL(it.ID),
+			Overview:      strings.TrimSpace(it.Overview),
+		})
+	}
+
+	pool := candidates
+	if exclude != "" && len(candidates) > 1 {
+		filtered := make([]WatchCatalogItem, 0, len(candidates))
+		for _, item := range candidates {
+			if item.ItemID != exclude {
+				filtered = append(filtered, item)
+			}
+		}
+		if len(filtered) > 0 {
+			pool = filtered
+		}
+	}
+
+	idx := 0
+	if len(pool) > 1 {
+		if n, err := rand.Int(rand.Reader, big.NewInt(int64(len(pool)))); err == nil {
+			idx = int(n.Int64())
+		}
+	}
+	return pool[idx], nil
+}
+
+// ResolveFirstEpisodeOfSeries picks the first episode of the first regular season (index >= 1),
+// skipping Season 0 (Specials) unless it is the only season available.
+func (c *JellyfinClient) ResolveFirstEpisodeOfSeries(ctx context.Context, seriesID string) (WatchEpisodeItem, []WatchEpisodeItem, error) {
+	seasons, err := c.GetSeasons(ctx, seriesID)
+	seasonID := ""
+	if err == nil && len(seasons) > 0 {
+		chosenIdx := -1
+		for i, s := range seasons {
+			if s.IndexNumber >= 1 {
+				if chosenIdx == -1 || s.IndexNumber < seasons[chosenIdx].IndexNumber {
+					chosenIdx = i
+				}
+			}
+		}
+		if chosenIdx == -1 {
+			chosenIdx = 0
+		}
+		seasonID = seasons[chosenIdx].SeasonID
+	}
+
+	eps, err := c.GetEpisodes(ctx, seriesID, seasonID)
+	if err != nil {
+		return WatchEpisodeItem{}, nil, err
+	}
+	if len(eps) == 0 && seasonID != "" {
+		eps, err = c.GetEpisodes(ctx, seriesID, "")
+		if err != nil {
+			return WatchEpisodeItem{}, nil, err
+		}
+	}
+	if len(eps) == 0 {
+		return WatchEpisodeItem{}, nil, fmt.Errorf("nenhum episodio disponivel encontrado para esta serie")
+	}
+	return eps[0], eps[1:], nil
+}
+
 func (c *JellyfinClient) SearchCatalog(ctx context.Context, query string) ([]WatchCatalogItem, error) {
 	res, err := c.SearchCatalogPage(ctx, query, "", "recent", 0, 20)
 	if err != nil {
@@ -659,7 +775,7 @@ func (c *JellyfinClient) GetEpisodes(ctx context.Context, seriesID, seasonID str
 	if strings.TrimSpace(seasonID) != "" {
 		q.Set("seasonId", seasonID)
 	}
-	q.Set("Fields", "RunTimeTicks")
+	q.Set("Fields", "RunTimeTicks,Overview")
 
 	var resp struct {
 		Items []struct {
@@ -670,6 +786,7 @@ func (c *JellyfinClient) GetEpisodes(ctx context.Context, seriesID, seasonID str
 			ParentIndexNumber int    `json:"ParentIndexNumber"`
 			IndexNumber       int    `json:"IndexNumber"`
 			RunTimeTicks      int64  `json:"RunTimeTicks"`
+			Overview          string `json:"Overview"`
 		} `json:"Items"`
 	}
 	path := fmt.Sprintf("/Shows/%s/Episodes?%s", url.PathEscape(seriesID), q.Encode())
@@ -694,6 +811,7 @@ func (c *JellyfinClient) GetEpisodes(ctx context.Context, seriesID, seasonID str
 			DurationSec:   durSec,
 			DurationLabel: formatWatchDuration(durSec),
 			Thumbnail:     thumb,
+			Overview:      strings.TrimSpace(ep.Overview),
 		})
 	}
 	return out, nil
@@ -716,6 +834,7 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 		IndexNumber       int    `json:"IndexNumber"`
 		ProductionYear    int    `json:"ProductionYear"`
 		RunTimeTicks      int64  `json:"RunTimeTicks"`
+		Overview          string `json:"Overview"`
 	}
 	itemPath := fmt.Sprintf("/Users/%s/Items/%s", url.PathEscape(userID), url.PathEscape(itemID))
 	if err := c.doJSON(ctx, http.MethodGet, itemPath, &item); err != nil {
@@ -766,6 +885,7 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 		DurationSec:   durSec,
 		DurationLabel: formatWatchDuration(durSec),
 		Thumbnail:     thumb,
+		Overview:      strings.TrimSpace(item.Overview),
 	}
 
 	if len(pb.MediaSources) > 0 {
