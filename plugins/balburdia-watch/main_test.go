@@ -123,8 +123,30 @@ func TestBuildTranscodeStreamURL(t *testing.T) {
 	if q.Get("AudioCodec") != "opus" || q.Get("AudioSampleRate") != "48000" || q.Get("AudioBitrate") != "192000" {
 		t.Fatalf("expected opus 48kHz 192k audio params, got codec=%q rate=%q bitrate=%q", q.Get("AudioCodec"), q.Get("AudioSampleRate"), q.Get("AudioBitrate"))
 	}
-	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "4000000" {
+	if q.Get("MaxHeight") != "1080" || q.Get("VideoBitrate") != "5000000" {
 		t.Fatalf("unexpected quality params: height=%s bitrate=%s", q.Get("MaxHeight"), q.Get("VideoBitrate"))
+	}
+	expectedTiers := map[string][2]string{
+		"480p":       {"480", "1500000"},
+		"720p":       {"720", "3000000"},
+		"720p_high":  {"720", "5000000"},
+		"1080p":      {"1080", "5000000"},
+		"1080p_high": {"1080", "8000000"},
+		"1440p":      {"1440", "10000000"},
+		"1440p_high": {"1440", "14000000"},
+		"2160p":      {"2160", "16000000"},
+		"2160p_high": {"2160", "24000000"},
+	}
+	for tier, want := range expectedTiers {
+		tierURL := BuildTranscodeStreamURL("https://jellyfin.example.com", "item123", "src456", tier, 24, 1, -1, 0, "bw_t", "dev_t")
+		p, pErr := url.Parse(tierURL)
+		if pErr != nil {
+			t.Fatalf("invalid url for tier %s: %v", tier, pErr)
+		}
+		if p.Query().Get("MaxHeight") != want[0] || p.Query().Get("VideoBitrate") != want[1] {
+			t.Fatalf("tier %s mismatch: got height=%s bitrate=%s, want height=%s bitrate=%s",
+				tier, p.Query().Get("MaxHeight"), p.Query().Get("VideoBitrate"), want[0], want[1])
+		}
 	}
 	if q.Get("SubtitleMethod") != "Encode" || q.Get("SubtitleStreamIndex") != "3" {
 		t.Fatalf("expected burned-in subtitle index 3, got method=%s index=%s", q.Get("SubtitleMethod"), q.Get("SubtitleStreamIndex"))
@@ -357,6 +379,46 @@ func TestBuildIngestFFmpegArgs(t *testing.T) {
 	}
 	if !strings.Contains(joined, "-af aresample=async=1000:first_pts=0") {
 		t.Fatalf("expected aresample=async=1000:first_pts=0 audio filter, got: %s", joined)
+	}
+}
+
+func TestVideoEncoderAndH264LevelArgs(t *testing.T) {
+	if h264LevelForHeight(720) != "4.1" || h264LevelForHeight(1080) != "4.1" {
+		t.Fatalf("expected level 4.1 for 720p/1080p")
+	}
+	if h264LevelForHeight(1440) != "5.0" {
+		t.Fatalf("expected level 5.0 for 1440p")
+	}
+	if h264LevelForHeight(2160) != "5.1" {
+		t.Fatalf("expected level 5.1 for 2160p")
+	}
+	if normalizeVideoEncoder(" NVENC ") != "nvenc" || normalizeVideoEncoder("bogus") != "cpu" || normalizeVideoEncoder("AUTO") != "auto" {
+		t.Fatalf("unexpected normalizeVideoEncoder behavior")
+	}
+
+	cpu4k := strings.Join(buildIngestFFmpegArgsWithEncoder("http://127.0.0.1:9/s", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 2160, 16000000, 24, "", "cpu"), " ")
+	if !strings.Contains(cpu4k, "-c:v libx264") || !strings.Contains(cpu4k, "-level 5.1") || !strings.Contains(cpu4k, "-bufsize 32000000") {
+		t.Fatalf("unexpected CPU 4K args: %s", cpu4k)
+	}
+
+	cpu2k := strings.Join(buildIngestFFmpegArgsWithEncoder("http://127.0.0.1:9/s", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 1440, 10000000, 24, "", "cpu"), " ")
+	if !strings.Contains(cpu2k, "-level 5.0") || !strings.Contains(cpu2k, "-bufsize 20000000") {
+		t.Fatalf("unexpected CPU 2K args: %s", cpu2k)
+	}
+
+	nvencArgs := strings.Join(buildIngestFFmpegArgsWithEncoder("http://127.0.0.1:9/s", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 2160, 24000000, 24, "", "nvenc"), " ")
+	if !strings.Contains(nvencArgs, "-c:v h264_nvenc") || !strings.Contains(nvencArgs, "-bf 0") || !strings.Contains(nvencArgs, "-forced-idr 1") || !strings.Contains(nvencArgs, "-level 5.1") || !strings.Contains(nvencArgs, "-bsf:v dump_extra=freq=keyframe") {
+		t.Fatalf("unexpected NVENC args: %s", nvencArgs)
+	}
+
+	vaapiArgs := strings.Join(buildIngestFFmpegArgsWithEncoder("http://127.0.0.1:9/s", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 1440, 14000000, 24, "", "vaapi"), " ")
+	if !strings.Contains(vaapiArgs, "-vaapi_device /dev/dri/renderD128") || !strings.Contains(vaapiArgs, "-c:v h264_vaapi") || !strings.Contains(vaapiArgs, "format=nv12,hwupload") || !strings.Contains(vaapiArgs, "-level 5.0") {
+		t.Fatalf("unexpected VAAPI args: %s", vaapiArgs)
+	}
+
+	qsvArgs := strings.Join(buildIngestFFmpegArgsWithEncoder("http://127.0.0.1:9/s", "tcp://127.0.0.1:1", "tcp://127.0.0.1:2", 2160, 16000000, 24, "", "qsv"), " ")
+	if !strings.Contains(qsvArgs, "-c:v h264_qsv") || !strings.Contains(qsvArgs, "-bf 0") || !strings.Contains(qsvArgs, "-level 5.1") {
+		t.Fatalf("unexpected QSV args: %s", qsvArgs)
 	}
 }
 

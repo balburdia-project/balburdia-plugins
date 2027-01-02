@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -64,6 +65,7 @@ type ScreenStreamer struct {
 	pauseGen              atomic.Int64
 	lastPLISent           atomic.Int64
 	volumePercent         atomic.Int32
+	videoEncoder          string
 	onRoomOccupancyChange func(botPresent bool, humanCount int)
 }
 
@@ -291,10 +293,123 @@ func NewScreenStreamer(
 		apiURL:                strings.TrimRight(apiURL, "/"),
 		botToken:              botToken,
 		botUserID:             botUserID,
+		videoEncoder:          "cpu",
 		onRoomOccupancyChange: onRoomOccupancyChange,
 	}
 	ss.volumePercent.Store(int32(defaultVolume))
 	return ss
+}
+
+func (ss *ScreenStreamer) SetVideoEncoder(mode string) {
+	ss.mu.Lock()
+	ss.videoEncoder = normalizeVideoEncoder(mode)
+	ss.mu.Unlock()
+}
+
+func (ss *ScreenStreamer) VideoEncoder() string {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return normalizeVideoEncoder(ss.videoEncoder)
+}
+
+func normalizeVideoEncoder(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto":
+		return "auto"
+	case "nvenc":
+		return "nvenc"
+	case "vaapi":
+		return "vaapi"
+	case "qsv":
+		return "qsv"
+	default:
+		return "cpu"
+	}
+}
+
+func h264LevelForHeight(maxHeight int) string {
+	if maxHeight >= 2160 {
+		return "5.1"
+	}
+	if maxHeight >= 1440 {
+		return "5.0"
+	}
+	return "4.1"
+}
+
+var (
+	ffmpegEncodersCacheMu sync.Mutex
+	ffmpegEncodersCache   = map[string]map[string]bool{}
+)
+
+func ffmpegSupportsEncoder(ffmpegPath, encoderName string) bool {
+	if strings.TrimSpace(ffmpegPath) == "" || strings.TrimSpace(encoderName) == "" {
+		return false
+	}
+	ffmpegEncodersCacheMu.Lock()
+	if cached, ok := ffmpegEncodersCache[ffmpegPath]; ok {
+		supported := cached[encoderName]
+		ffmpegEncodersCacheMu.Unlock()
+		return supported
+	}
+	ffmpegEncodersCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-encoders").CombinedOutput()
+	supportedMap := map[string]bool{}
+	if err == nil || len(out) > 0 {
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && strings.HasPrefix(fields[0], "V") {
+				supportedMap[fields[1]] = true
+			}
+		}
+	}
+
+	ffmpegEncodersCacheMu.Lock()
+	ffmpegEncodersCache[ffmpegPath] = supportedMap
+	ffmpegEncodersCacheMu.Unlock()
+	return supportedMap[encoderName]
+}
+
+func resolveEffectiveVideoEncoder(ffmpegPath, requested string) string {
+	mode := normalizeVideoEncoder(requested)
+	switch mode {
+	case "cpu":
+		return "cpu"
+	case "nvenc":
+		if ffmpegSupportsEncoder(ffmpegPath, "h264_nvenc") {
+			return "nvenc"
+		}
+		log.Printf("[balburdia-watch] [stream] Aviso: h264_nvenc nao disponivel no FFmpeg; usando CPU (libx264)")
+		return "cpu"
+	case "vaapi":
+		if ffmpegSupportsEncoder(ffmpegPath, "h264_vaapi") {
+			return "vaapi"
+		}
+		log.Printf("[balburdia-watch] [stream] Aviso: h264_vaapi nao disponivel no FFmpeg; usando CPU (libx264)")
+		return "cpu"
+	case "qsv":
+		if ffmpegSupportsEncoder(ffmpegPath, "h264_qsv") {
+			return "qsv"
+		}
+		log.Printf("[balburdia-watch] [stream] Aviso: h264_qsv nao disponivel no FFmpeg; usando CPU (libx264)")
+		return "cpu"
+	case "auto":
+		if ffmpegSupportsEncoder(ffmpegPath, "h264_nvenc") {
+			return "nvenc"
+		}
+		if ffmpegSupportsEncoder(ffmpegPath, "h264_qsv") {
+			return "qsv"
+		}
+		if ffmpegSupportsEncoder(ffmpegPath, "h264_vaapi") {
+			return "vaapi"
+		}
+		return "cpu"
+	default:
+		return "cpu"
+	}
 }
 
 func (ss *ScreenStreamer) SetVolume(vol int) {
@@ -1269,23 +1384,36 @@ func escapeFFmpegFilterPath(p string) string {
 }
 
 func buildIngestFFmpegArgs(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int) []string {
-	return buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, "")
+	return buildIngestFFmpegArgsWithEncoder(localStreamURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, "", "cpu")
 }
 
 func buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int, localSubtitlePath string) []string {
+	return buildIngestFFmpegArgsWithEncoder(localStreamURL, videoTCPURL, audioTCPURL, maxHeight, videoBitrate, fps, localSubtitlePath, "cpu")
+}
+
+func buildIngestFFmpegArgsWithEncoder(localStreamURL, videoTCPURL, audioTCPURL string, maxHeight, videoBitrate, fps int, localSubtitlePath, encoder string) []string {
 	if fps != 30 {
 		fps = 24
 	}
 	gop := fps
+	level := h264LevelForHeight(maxHeight)
 	bitrateStr := strconv.Itoa(videoBitrate)
-	bufSizeStr := strconv.Itoa(videoBitrate)
+	bufSize := videoBitrate
+	if videoBitrate >= 10000000 {
+		bufSize = videoBitrate * 2
+	}
+	bufSizeStr := strconv.Itoa(bufSize)
+	enc := normalizeVideoEncoder(encoder)
+	if enc == "auto" {
+		enc = "cpu"
+	}
 	vf := fmt.Sprintf("scale=-2:'min(%d,ih)'", maxHeight)
 	if cleanSub := strings.TrimSpace(localSubtitlePath); cleanSub != "" {
 		vf = fmt.Sprintf("scale=-2:'min(%d,ih)',subtitles=filename=%s", maxHeight, escapeFFmpegFilterPath(cleanSub))
 	}
 	af := "aresample=async=1000:first_pts=0"
 
-	return []string{
+	args := []string{
 		"-hide_banner",
 		"-loglevel", "error",
 		"-fflags", "+genpts",
@@ -1295,36 +1423,120 @@ func buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL 
 		"-reconnect", "1",
 		"-reconnect_streamed", "1",
 		"-reconnect_delay_max", "5",
-		"-i", localStreamURL,
-		"-map", "0:v:0",
-		"-vf", vf,
-		"-c:v", "libx264",
-		"-preset", "ultrafast",
-		"-tune", "zerolatency",
-		"-profile:v", "baseline",
-		"-level", "4.1",
-		"-pix_fmt", "yuv420p",
-		"-slices", "1",
-		"-g", strconv.Itoa(gop),
-		"-keyint_min", strconv.Itoa(gop),
-		"-sc_threshold", "0",
-		"-x264-params", "repeat-headers=1",
-		"-b:v", bitrateStr,
-		"-maxrate", bitrateStr,
-		"-bufsize", bufSizeStr,
-		"-vsync", "cfr",
-		"-r", strconv.Itoa(fps),
-		"-avoid_negative_ts", "make_zero",
-		"-max_muxing_queue_size", "1024",
-		"-f", "h264",
-		videoTCPURL,
+	}
+	if enc == "vaapi" {
+		vaapiDevice := strings.TrimSpace(os.Getenv("BALBURDIA_VAAPI_DEVICE"))
+		if vaapiDevice == "" {
+			vaapiDevice = "/dev/dri/renderD128"
+		}
+		args = append(args, "-vaapi_device", vaapiDevice)
+	}
+	args = append(args, "-i", localStreamURL)
+
+	switch enc {
+	case "nvenc":
+		args = append(args,
+			"-map", "0:v:0",
+			"-vf", vf,
+			"-c:v", "h264_nvenc",
+			"-preset", "fast",
+			"-rc", "cbr",
+			"-zerolatency", "1",
+			"-bf", "0",
+			"-forced-idr", "1",
+			"-profile:v", "baseline",
+			"-level", level,
+			"-pix_fmt", "yuv420p",
+			"-g", strconv.Itoa(gop),
+			"-keyint_min", strconv.Itoa(gop),
+			"-b:v", bitrateStr,
+			"-maxrate", bitrateStr,
+			"-bufsize", bufSizeStr,
+			"-vsync", "cfr",
+			"-r", strconv.Itoa(fps),
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "1024",
+			"-bsf:v", "dump_extra=freq=keyframe",
+			"-f", "h264",
+			videoTCPURL,
+		)
+	case "vaapi":
+		args = append(args,
+			"-map", "0:v:0",
+			"-vf", vf+",format=nv12,hwupload",
+			"-c:v", "h264_vaapi",
+			"-bf", "0",
+			"-profile:v", "constrained_baseline",
+			"-level", level,
+			"-g", strconv.Itoa(gop),
+			"-b:v", bitrateStr,
+			"-maxrate", bitrateStr,
+			"-bufsize", bufSizeStr,
+			"-vsync", "cfr",
+			"-r", strconv.Itoa(fps),
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "1024",
+			"-bsf:v", "dump_extra=freq=keyframe",
+			"-f", "h264",
+			videoTCPURL,
+		)
+	case "qsv":
+		args = append(args,
+			"-map", "0:v:0",
+			"-vf", vf,
+			"-c:v", "h264_qsv",
+			"-preset", "veryfast",
+			"-bf", "0",
+			"-profile:v", "baseline",
+			"-level", level,
+			"-g", strconv.Itoa(gop),
+			"-b:v", bitrateStr,
+			"-maxrate", bitrateStr,
+			"-bufsize", bufSizeStr,
+			"-vsync", "cfr",
+			"-r", strconv.Itoa(fps),
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "1024",
+			"-bsf:v", "dump_extra=freq=keyframe",
+			"-f", "h264",
+			videoTCPURL,
+		)
+	default:
+		args = append(args,
+			"-map", "0:v:0",
+			"-vf", vf,
+			"-c:v", "libx264",
+			"-preset", "ultrafast",
+			"-tune", "zerolatency",
+			"-profile:v", "baseline",
+			"-level", level,
+			"-pix_fmt", "yuv420p",
+			"-slices", "1",
+			"-g", strconv.Itoa(gop),
+			"-keyint_min", strconv.Itoa(gop),
+			"-sc_threshold", "0",
+			"-x264-params", "repeat-headers=1",
+			"-b:v", bitrateStr,
+			"-maxrate", bitrateStr,
+			"-bufsize", bufSizeStr,
+			"-vsync", "cfr",
+			"-r", strconv.Itoa(fps),
+			"-avoid_negative_ts", "make_zero",
+			"-max_muxing_queue_size", "1024",
+			"-f", "h264",
+			videoTCPURL,
+		)
+	}
+
+	args = append(args,
 		"-map", "0:a:0?",
 		"-af", af,
 		"-ac", "2",
 		"-ar", "48000",
 		"-f", "s16le",
 		audioTCPURL,
-	}
+	)
+	return args
 }
 
 // StreamAV launches a single synchronized FFmpeg transcode/ingest reader from Jellyfin and feeds
@@ -1384,6 +1596,68 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 		return false, fmt.Errorf("ffmpeg nao encontrado no servidor")
 	}
 
+	effectiveEncoder := resolveEffectiveVideoEncoder(ffmpegPath, ss.VideoEncoder())
+	finishedNormally, producedFrame, err := ss.streamAVAttempt(
+		streamCtx,
+		ffmpegPath,
+		videoTrack,
+		audioTrack,
+		cachedIDR,
+		keepaliveWallBase,
+		stopSeekKeepalive,
+		streamURL,
+		apiKey,
+		deviceID,
+		quality,
+		fps,
+		startSec,
+		localSubtitlePath,
+		effectiveEncoder,
+		onFirstFrame,
+		onProgressSec,
+	)
+	if effectiveEncoder != "cpu" && err != nil && !producedFrame && ctx.Err() == nil {
+		log.Printf("[balburdia-watch] [stream] Aviso: encoder de hardware (%s) falhou antes do primeiro quadro (%v); fazendo fallback automatico para CPU (libx264)", effectiveEncoder, err)
+		finishedNormally, _, err = ss.streamAVAttempt(
+			streamCtx,
+			ffmpegPath,
+			videoTrack,
+			audioTrack,
+			cachedIDR,
+			keepaliveWallBase,
+			stopSeekKeepalive,
+			streamURL,
+			apiKey,
+			deviceID,
+			quality,
+			fps,
+			startSec,
+			localSubtitlePath,
+			"cpu",
+			onFirstFrame,
+			onProgressSec,
+		)
+	}
+	return finishedNormally, err
+}
+
+func (ss *ScreenStreamer) streamAVAttempt(
+	parentCtx context.Context,
+	ffmpegPath string,
+	videoTrack, audioTrack *webrtc.TrackLocalStaticSample,
+	cachedIDR []byte,
+	keepaliveWallBase *time.Time,
+	stopSeekKeepalive func(),
+	streamURL, apiKey, deviceID, quality string,
+	fps, startSec int,
+	localSubtitlePath string,
+	effectiveEncoder string,
+	onFirstFrame func(),
+	onProgressSec func(sec int),
+) (finishedNormally bool, producedFrame bool, err error) {
+	streamCtx, streamCancel := context.WithCancel(parentCtx)
+	defer streamCancel()
+
 	_, prof := resolveQualityProfile(quality)
 	if fps != 30 {
 		fps = 24
@@ -1392,13 +1666,13 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 
 	videoLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer videoLn.Close()
 
 	audioLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer audioLn.Close()
 
@@ -1432,11 +1706,11 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 
 	localStreamURL, closeProxy, err := startLocalStreamAuthProxy(streamCtx, streamURL, apiKey, deviceID)
 	if err != nil {
-		return false, fmt.Errorf("falha ao iniciar proxy local de stream: %w", err)
+		return false, false, fmt.Errorf("falha ao iniciar proxy local de stream: %w", err)
 	}
 	defer closeProxy()
 
-	ingestArgs := buildIngestFFmpegArgsWithSubtitle(localStreamURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, localSubtitlePath)
+	ingestArgs := buildIngestFFmpegArgsWithEncoder(localStreamURL, videoTCPURL, audioTCPURL, prof.MaxHeight, prof.VideoBitrate, fps, localSubtitlePath, effectiveEncoder)
 
 	opusEncArgs := []string{
 		"-hide_banner",
@@ -1466,24 +1740,24 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 	cmdOpus := exec.Command(ffmpegPath, opusEncArgs...)
 	opusStdin, err := cmdOpus.StdinPipe()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	opusStdout, err := cmdOpus.StdoutPipe()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var opusStderr bytes.Buffer
 	cmdOpus.Stderr = &opusStderr
 
 	if err := cmdOpus.Start(); err != nil {
-		return false, fmt.Errorf("falha ao iniciar encoder opus ffmpeg: %w", err)
+		return false, false, fmt.Errorf("falha ao iniciar encoder opus ffmpeg: %w", err)
 	}
 	if err := cmdIngest.Start(); err != nil {
 		if cmdOpus.Process != nil {
 			_ = cmdOpus.Process.Kill()
 		}
 		_ = cmdOpus.Wait()
-		return false, fmt.Errorf("falha ao iniciar stream ffmpeg: %w", err)
+		return false, false, fmt.Errorf("falha ao iniciar stream ffmpeg: %w", err)
 	}
 
 	doneWatch := make(chan struct{})
@@ -1537,16 +1811,16 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 			if audioConn != nil {
 				_ = audioConn.Close()
 			}
-			return false, nil
+			return false, false, nil
 		case <-openTimer.C:
 			if audioConn != nil {
 				_ = audioConn.Close()
 			}
 			errMsg := strings.TrimSpace(ingestStderr.String())
 			if errMsg != "" {
-				return false, fmt.Errorf("timeout ao abrir video do Jellyfin: %s", errMsg)
+				return false, false, fmt.Errorf("timeout ao abrir video do Jellyfin: %s", errMsg)
 			}
-			return false, fmt.Errorf("timeout ao abrir video do Jellyfin")
+			return false, false, fmt.Errorf("timeout ao abrir video do Jellyfin")
 		}
 		if vCh == nil && videoConn == nil {
 			break
@@ -1556,7 +1830,7 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 		if audioConn != nil {
 			_ = audioConn.Close()
 		}
-		return false, fmt.Errorf("conexao de video fechada antes de iniciar")
+		return false, false, fmt.Errorf("conexao de video fechada antes de iniciar")
 	}
 	defer videoConn.Close()
 
@@ -1567,7 +1841,7 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 				audioConn = conn
 			}
 		case <-streamCtx.Done():
-			return false, nil
+			return false, false, nil
 		case <-time.After(5 * time.Second):
 			log.Printf("[balburdia-watch] [stream] Aviso: stream sem conexao de audio apos 5s")
 		}
@@ -1808,24 +2082,24 @@ func (ss *ScreenStreamer) StreamAVWithSubtitle(
 	_ = audioConn
 	wg.Wait()
 
-	if ctx.Err() != nil {
-		return false, nil
+	if parentCtx.Err() != nil {
+		return false, frameCount > 0, nil
 	}
 	if videoErr != nil && videoErr != io.EOF {
 		errTxt := strings.TrimSpace(ingestStderr.String())
 		if errTxt != "" {
-			return false, fmt.Errorf("erro no stream de video (%v): %s", videoErr, errTxt)
+			return false, frameCount > 0, fmt.Errorf("erro no stream de video (%v): %s", videoErr, errTxt)
 		}
-		return false, videoErr
+		return false, frameCount > 0, videoErr
 	}
 	if frameCount == 0 {
 		errTxt := strings.TrimSpace(ingestStderr.String())
 		if errTxt != "" {
-			return false, fmt.Errorf("stream sem quadros de video: %s", errTxt)
+			return false, false, fmt.Errorf("stream sem quadros de video: %s", errTxt)
 		}
-		return false, fmt.Errorf("stream encerrado sem quadros de video")
+		return false, false, fmt.Errorf("stream encerrado sem quadros de video")
 	}
 
-	return true, nil
+	return true, true, nil
 }
 

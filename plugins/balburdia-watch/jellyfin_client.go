@@ -26,9 +26,14 @@ type QualityProfile struct {
 
 var qualityProfiles = map[string]QualityProfile{
 	"480p":       {MaxHeight: 480, VideoBitrate: 1500000, Label: "480p"},
-	"720p":       {MaxHeight: 720, VideoBitrate: 2500000, Label: "720p"},
-	"1080p":      {MaxHeight: 1080, VideoBitrate: 4000000, Label: "1080p"},
-	"1080p_high": {MaxHeight: 1080, VideoBitrate: 6000000, Label: "1080p High"},
+	"720p":       {MaxHeight: 720, VideoBitrate: 3000000, Label: "720p"},
+	"720p_high":  {MaxHeight: 720, VideoBitrate: 5000000, Label: "720p High"},
+	"1080p":      {MaxHeight: 1080, VideoBitrate: 5000000, Label: "1080p"},
+	"1080p_high": {MaxHeight: 1080, VideoBitrate: 8000000, Label: "1080p High"},
+	"1440p":      {MaxHeight: 1440, VideoBitrate: 10000000, Label: "1440p (2K)"},
+	"1440p_high": {MaxHeight: 1440, VideoBitrate: 14000000, Label: "1440p (2K High)"},
+	"2160p":      {MaxHeight: 2160, VideoBitrate: 16000000, Label: "2160p (4K)"},
+	"2160p_high": {MaxHeight: 2160, VideoBitrate: 24000000, Label: "2160p (4K High)"},
 }
 
 func resolveQualityProfile(q string) (string, QualityProfile) {

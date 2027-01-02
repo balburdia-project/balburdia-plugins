@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2027-01-02T02:08:00Z",
+  "updated_at": "2027-01-02T06:45:00Z",
   "plugins": [
     {
       "id": "youtube-music",
@@ -149,7 +149,7 @@
     {
       "id": "balburdia-watch",
       "name": "Balburdia Watch",
-      "version": "0.1.14",
+      "version": "0.1.15",
       "description": "Plugin independente nao oficial para assistir filmes e series em grupo na sala de voz, conectado ao seu proprio servidor Jellyfin com selecao de qualidade, audio e legendas.",
       "description_en": "Independent unofficial watch-party plugin for streaming movies and series to the voice room screen directly from your own Jellyfin server with quality, audio, and subtitle controls.",
       "author": "Balburdia Project",
@@ -161,15 +161,15 @@
       "binary_name": "balburdia-watch",
       "download_urls": {
         "linux_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.14/balburdia-watch-linux-amd64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.15/balburdia-watch-linux-amd64.tar.gz",
           "sha256": ""
         },
         "linux_arm64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.14/balburdia-watch-linux-arm64.tar.gz",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.15/balburdia-watch-linux-arm64.tar.gz",
           "sha256": ""
         },
         "windows_amd64": {
-          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.14/balburdia-watch-windows-amd64.zip",
+          "url": "https://github.com/balburdia-project/balburdia-plugins/releases/download/balburdia-watch-v0.1.15/balburdia-watch-windows-amd64.zip",
           "sha256": ""
         }
       },
@@ -222,9 +222,14 @@
           "default": "720p",
           "options": [
             { "value": "480p", "label": "480p (1,5 Mbps - mais leve)", "label_en": "480p (1.5 Mbps - lightweight)" },
-            { "value": "720p", "label": "720p (2,5 Mbps - recomendado)", "label_en": "720p (2.5 Mbps - recommended)" },
-            { "value": "1080p", "label": "1080p (4 Mbps)", "label_en": "1080p (4 Mbps)" },
-            { "value": "1080p_high", "label": "1080p Alta (6 Mbps)", "label_en": "1080p High (6 Mbps)" }
+            { "value": "720p", "label": "720p (3 Mbps - recomendado)", "label_en": "720p (3 Mbps - recommended)" },
+            { "value": "720p_high", "label": "720p Alta (5 Mbps)", "label_en": "720p High (5 Mbps)" },
+            { "value": "1080p", "label": "1080p (5 Mbps)", "label_en": "1080p (5 Mbps)" },
+            { "value": "1080p_high", "label": "1080p Alta (8 Mbps)", "label_en": "1080p High (8 Mbps)" },
+            { "value": "1440p", "label": "1440p 2K (10 Mbps)", "label_en": "1440p 2K (10 Mbps)" },
+            { "value": "1440p_high", "label": "1440p 2K Alta (14 Mbps)", "label_en": "1440p 2K High (14 Mbps)" },
+            { "value": "2160p", "label": "2160p 4K (16 Mbps)", "label_en": "2160p 4K (16 Mbps)" },
+            { "value": "2160p_high", "label": "2160p 4K Alta (24 Mbps)", "label_en": "2160p 4K High (24 Mbps)" }
           ]
         },
         {
@@ -236,6 +241,22 @@
           "options": [
             { "value": "24", "label": "24 fps (cinema - menor uso de CPU/banda)", "label_en": "24 fps (cinema - lower CPU/bandwidth)" },
             { "value": "30", "label": "30 fps", "label_en": "30 fps" }
+          ]
+        },
+        {
+          "key": "video_encoder",
+          "type": "select",
+          "label": "Encoder de transcodificacao (CPU / GPU)",
+          "label_en": "Transcode Encoder (CPU / GPU)",
+          "description": "Use GPU dedicada para reduzir o uso de CPU em 2K e 4K. Caso o encoder escolhido nao esteja disponivel ou falhe, o plugin volta automaticamente para CPU (libx264).",
+          "description_en": "Use a dedicated GPU to reduce CPU load in 2K and 4K. Falls back automatically to CPU (libx264) if unavailable or if hardware encoding fails.",
+          "default": "cpu",
+          "options": [
+            { "value": "cpu", "label": "CPU (libx264 - padrao)", "label_en": "CPU (libx264 - default)" },
+            { "value": "auto", "label": "Automatico (detectar GPU, fallback CPU)", "label_en": "Auto (detect GPU, CPU fallback)" },
+            { "value": "nvenc", "label": "NVIDIA NVENC (GTX 1050 Ti / RTX)", "label_en": "NVIDIA NVENC (GTX 1050 Ti / RTX)" },
+            { "value": "vaapi", "label": "Linux VAAPI (AMD / Intel)", "label_en": "Linux VAAPI (AMD / Intel)" },
+            { "value": "qsv", "label": "Intel Quick Sync (QSV)", "label_en": "Intel Quick Sync (QSV)" }
           ]
         },
         {

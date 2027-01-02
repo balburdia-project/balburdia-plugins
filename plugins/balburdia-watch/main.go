@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.14"
+const pluginVersion = "0.1.15"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -28,6 +28,7 @@ type PluginConfig struct {
 	JellyfinUsername      string `json:"jellyfin_username"`
 	DefaultQuality        string `json:"default_quality"`
 	DefaultFPS            string `json:"default_fps"`
+	VideoEncoder          string `json:"video_encoder"`
 	PreferredAudioLang    string `json:"preferred_audio_lang"`
 	PreferredSubtitleLang string `json:"preferred_subtitle_lang"`
 	DefaultVolume         int    `json:"default_volume"`
@@ -288,6 +289,9 @@ func (e *WatchEngine) applyConfigRaw(raw []byte) {
 	if cfg.DefaultFPS == "" {
 		cfg.DefaultFPS = "24"
 	}
+	if cfg.VideoEncoder == "" {
+		cfg.VideoEncoder = "cpu"
+	}
 
 	if v, ok := m["text_channel_id"].(string); ok {
 		cfg.TextChannelID = strings.TrimSpace(v)
@@ -310,6 +314,9 @@ func (e *WatchEngine) applyConfigRaw(raw []byte) {
 		parsedFPS := parseConfigFPS(rawFPS)
 		cfg.DefaultFPS = strconv.Itoa(parsedFPS)
 		e.fps = parsedFPS
+	}
+	if v, ok := m["video_encoder"].(string); ok && strings.TrimSpace(v) != "" {
+		cfg.VideoEncoder = normalizeVideoEncoder(v)
 	}
 	if v, ok := m["preferred_audio_lang"].(string); ok {
 		cfg.PreferredAudioLang = strings.ToLower(strings.TrimSpace(v))
@@ -347,6 +354,7 @@ func (e *WatchEngine) applyConfigRaw(raw []byte) {
 
 	if e.streamer != nil {
 		e.streamer.SetVolume(cfg.DefaultVolume)
+		e.streamer.SetVideoEncoder(cfg.VideoEncoder)
 	}
 }
 

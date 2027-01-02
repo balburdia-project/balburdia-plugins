@@ -9,7 +9,7 @@ Repositório oficial de plugins e catálogo do Marketplace para o Balburdia.
 | Plugin | ID | Versão | Descrição |
 | :--- | :--- | :--- | :--- |
 | **[Balburdia Music](plugins/youtube-music/README.md)** | `youtube-music` | `0.3.5` | Reprodutor multi-fonte de músicas e playlists em tempo real com suporte a YouTube, YouTube Music, Spotify, Deezer, Apple Music, SoundCloud, Bandcamp e streams diretos de áudio / rádios online. Inclui embaralhar em 1 clique, mover para o topo (`#1`), gerenciamento completo da fila e troca ao vivo opcional de faixa de áudio e legendas. |
-| **Balburdia Watch** | `balburdia-watch` | `0.1.13` | Plugin independente não oficial para assistir filmes e séries na sala de voz diretamente do seu próprio servidor Jellyfin. |
+| **[Balburdia Watch](plugins/balburdia-watch/README.md)** | `balburdia-watch` | `0.1.15` | Plugin independente não oficial para assistir filmes, séries e animes na sala de voz diretamente do seu próprio servidor Jellyfin. Inclui preview com sinopse dentro da interface, reprodução aleatória, perfis de qualidade de 480p até 4K Alta, troca ao vivo de áudio/legenda e transcodificação opcional por GPU (`nvenc`, `vaapi`, `qsv`) com fallback automático para CPU. |
 
 ## Estrutura do Repositório
 
@@ -26,6 +26,7 @@ balburdia-plugins/
 │   │   ├── sources.go             # Resolvers multi-fonte e matching inteligente no YouTube
 │   │   └── voice_player.go        # Player WebRTC de áudio/vídeo e cache de stream
 │   └── balburdia-watch/
+│       ├── README.md              # Perfis de qualidade (480p-4K), configuração e guia de transcode GPU/CPU
 │       └── ...                    # Plugin de watch-party via Jellyfin
 └── .github/
     └── workflows/
