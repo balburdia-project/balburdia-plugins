@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const pluginVersion = "0.1.15"
+const pluginVersion = "0.1.16"
 
 type PluginConfig struct {
 	TextChannelID         string `json:"text_channel_id"`
@@ -57,6 +57,7 @@ type WatchQueueTrack struct {
 	Overview        string              `json:"overview,omitempty"`
 	RequestedBy     string              `json:"requested_by,omitempty"`
 	MediaSourceID   string              `json:"media_source_id,omitempty"`
+	SourceMaxHeight int                 `json:"source_max_height,omitempty"`
 	AudioStreams    []WatchStreamOption `json:"audio_streams,omitempty"`
 	SubtitleStreams []WatchStreamOption `json:"subtitle_streams,omitempty"`
 }
@@ -97,6 +98,8 @@ type WatchCardPayload struct {
 	IsPaused          bool                 `json:"is_paused"`
 	LoopMode          string               `json:"loop_mode,omitempty"`
 	Quality           string               `json:"quality"`
+	SourceMaxHeight   int                  `json:"source_max_height,omitempty"`
+	QualityOptions    []WatchQualityOption `json:"quality_options,omitempty"`
 	FPS               int                  `json:"fps"`
 	Volume            int                  `json:"volume"`
 	ElapsedSec        int                  `json:"elapsed_sec"`
@@ -422,6 +425,12 @@ func (e *WatchEngine) buildCardJSON() string {
 		elapsed = durSec
 	}
 
+	sourceMaxHeight := 0
+	if e.current != nil {
+		sourceMaxHeight = e.current.SourceMaxHeight
+	}
+	effectiveQuality := clampQualityForSource(e.quality, sourceMaxHeight)
+
 	payload := WatchCardPayload{
 		PluginID:          e.pluginID,
 		Kind:              "watch_player",
@@ -432,7 +441,9 @@ func (e *WatchEngine) buildCardJSON() string {
 		IsPlaying:         e.isPlaying,
 		IsPaused:          e.isPaused,
 		LoopMode:          e.loopMode,
-		Quality:           e.quality,
+		Quality:           effectiveQuality,
+		SourceMaxHeight:   sourceMaxHeight,
+		QualityOptions:    availableQualityOptionsForHeight(sourceMaxHeight),
 		FPS:               e.fps,
 		Volume:            e.volume,
 		ElapsedSec:        elapsed,
@@ -723,7 +734,7 @@ func (e *WatchEngine) startCurrentTrackLocked(startSec int, preserveSelectedStre
 	voiceID := e.voiceChannelID
 	voiceName := e.voiceChannelName
 	volumePercent := e.volume
-	quality := e.quality
+	quality := clampQualityForSource(e.quality, track.SourceMaxHeight)
 	fps := e.fps
 	audioIdx := e.audioIndex
 	subIdx := e.subtitleIndex
@@ -1026,6 +1037,7 @@ func metaToQueueTrack(meta WatchItemPlaybackMeta, requestedBy string) WatchQueue
 		Overview:        meta.Overview,
 		RequestedBy:     requestedBy,
 		MediaSourceID:   meta.MediaSourceID,
+		SourceMaxHeight: meta.SourceMaxHeight,
 		AudioStreams:    meta.AudioStreams,
 		SubtitleStreams: meta.SubtitleStreams,
 	}
@@ -1624,6 +1636,10 @@ func (e *WatchEngine) handleInteract(req InteractRequest) map[string]interface{}
 	case "set_quality":
 		qKey, prof := resolveQualityProfile(req.Value)
 		e.mu.Lock()
+		if e.current != nil && e.current.SourceMaxHeight > 0 {
+			qKey = clampQualityForSource(qKey, e.current.SourceMaxHeight)
+			_, prof = resolveQualityProfile(qKey)
+		}
 		e.quality = qKey
 		if e.current != nil {
 			curSec := e.snapshotCurrentElapsedLocked()

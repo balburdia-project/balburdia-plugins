@@ -422,6 +422,65 @@ func TestVideoEncoderAndH264LevelArgs(t *testing.T) {
 	}
 }
 
+func TestSourceResolutionQualityFilteringAndClamp(t *testing.T) {
+	cases := []struct {
+		w, h int
+		want int
+	}{
+		{0, 0, 0},
+		{3840, 2160, 2160},
+		{3840, 1600, 2160},
+		{2560, 1440, 1440},
+		{2560, 1080, 1440},
+		{1920, 1080, 1080},
+		{1920, 800, 1080},
+		{1280, 720, 720},
+		{1280, 536, 720},
+		{640, 480, 480},
+	}
+	for _, tc := range cases {
+		if got := effectiveSourceTierHeight(tc.w, tc.h); got != tc.want {
+			t.Fatalf("effectiveSourceTierHeight(%d,%d)=%d, want %d", tc.w, tc.h, got, tc.want)
+		}
+	}
+
+	opts1080 := availableQualityOptionsForHeight(1080)
+	if len(opts1080) != 5 {
+		t.Fatalf("expected 5 quality options for 1080p source, got %d: %+v", len(opts1080), opts1080)
+	}
+	for _, opt := range opts1080 {
+		if strings.HasPrefix(opt.Value, "1440p") || strings.HasPrefix(opt.Value, "2160p") {
+			t.Fatalf("1080p source must not expose %s", opt.Value)
+		}
+	}
+
+	optsAll := availableQualityOptionsForHeight(0)
+	if len(optsAll) != len(orderedQualityOptions) {
+		t.Fatalf("expected all %d options for unknown resolution, got %d", len(orderedQualityOptions), len(optsAll))
+	}
+
+	opts4k := availableQualityOptionsForHeight(2160)
+	if len(opts4k) != len(orderedQualityOptions) {
+		t.Fatalf("expected all %d options for 4K source, got %d", len(orderedQualityOptions), len(opts4k))
+	}
+
+	if got := clampQualityForSource("2160p_high", 1080); got != "1080p_high" {
+		t.Fatalf("clamp 2160p_high -> 1080 source = %q, want 1080p_high", got)
+	}
+	if got := clampQualityForSource("2160p", 1440); got != "1440p" {
+		t.Fatalf("clamp 2160p -> 1440 source = %q, want 1440p", got)
+	}
+	if got := clampQualityForSource("1080p_high", 720); got != "720p_high" {
+		t.Fatalf("clamp 1080p_high -> 720 source = %q, want 720p_high", got)
+	}
+	if got := clampQualityForSource("720p", 480); got != "480p" {
+		t.Fatalf("clamp 720p -> 480 source = %q, want 480p", got)
+	}
+	if got := clampQualityForSource("2160p_high", 0); got != "2160p_high" {
+		t.Fatalf("clamp with unknown source should keep requested value, got %q", got)
+	}
+}
+
 func TestPauseEpochInvalidatesStalePauseLoop(t *testing.T) {
 	ss := NewScreenStreamer("http://127.0.0.1:8080", "tok", "bot1", 80, nil)
 	ss.mu.Lock()

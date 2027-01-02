@@ -24,6 +24,12 @@ type QualityProfile struct {
 	Label        string
 }
 
+type WatchQualityOption struct {
+	Value   string `json:"value"`
+	LabelEn string `json:"label_en"`
+	LabelPt string `json:"label_pt"`
+}
+
 var qualityProfiles = map[string]QualityProfile{
 	"480p":       {MaxHeight: 480, VideoBitrate: 1500000, Label: "480p"},
 	"720p":       {MaxHeight: 720, VideoBitrate: 3000000, Label: "720p"},
@@ -36,12 +42,90 @@ var qualityProfiles = map[string]QualityProfile{
 	"2160p_high": {MaxHeight: 2160, VideoBitrate: 24000000, Label: "2160p (4K High)"},
 }
 
+var orderedQualityOptions = []WatchQualityOption{
+	{Value: "480p", LabelEn: "480p (1.5 Mbps)", LabelPt: "480p (1,5 Mbps)"},
+	{Value: "720p", LabelEn: "720p (3 Mbps)", LabelPt: "720p (3 Mbps)"},
+	{Value: "720p_high", LabelEn: "720p High (5 Mbps)", LabelPt: "720p Alta (5 Mbps)"},
+	{Value: "1080p", LabelEn: "1080p (5 Mbps)", LabelPt: "1080p (5 Mbps)"},
+	{Value: "1080p_high", LabelEn: "1080p High (8 Mbps)", LabelPt: "1080p Alta (8 Mbps)"},
+	{Value: "1440p", LabelEn: "1440p 2K (10 Mbps)", LabelPt: "1440p 2K (10 Mbps)"},
+	{Value: "1440p_high", LabelEn: "1440p 2K High (14 Mbps)", LabelPt: "1440p 2K Alta (14 Mbps)"},
+	{Value: "2160p", LabelEn: "2160p 4K (16 Mbps)", LabelPt: "2160p 4K (16 Mbps)"},
+	{Value: "2160p_high", LabelEn: "2160p 4K High (24 Mbps)", LabelPt: "2160p 4K Alta (24 Mbps)"},
+}
+
 func resolveQualityProfile(q string) (string, QualityProfile) {
 	trimmed := strings.ToLower(strings.TrimSpace(q))
 	if prof, ok := qualityProfiles[trimmed]; ok {
 		return trimmed, prof
 	}
 	return "720p", qualityProfiles["720p"]
+}
+
+// effectiveSourceTierHeight maps raw video dimensions (including 2.39:1 widescreen crops)
+// to the highest standard output tier so plugins never hide 4K on letterboxed 3840x1600 files.
+func effectiveSourceTierHeight(width, height int) int {
+	if width <= 0 && height <= 0 {
+		return 0
+	}
+	if height >= 2000 || width >= 3600 {
+		return 2160
+	}
+	if height >= 1350 || width >= 2400 {
+		return 1440
+	}
+	if height >= 960 || width >= 1750 {
+		return 1080
+	}
+	if height >= 640 || width >= 1150 {
+		return 720
+	}
+	return 480
+}
+
+func availableQualityOptionsForHeight(sourceTierHeight int) []WatchQualityOption {
+	if sourceTierHeight <= 0 {
+		out := make([]WatchQualityOption, len(orderedQualityOptions))
+		copy(out, orderedQualityOptions)
+		return out
+	}
+	out := make([]WatchQualityOption, 0, len(orderedQualityOptions))
+	for _, opt := range orderedQualityOptions {
+		if prof, ok := qualityProfiles[opt.Value]; ok && prof.MaxHeight <= sourceTierHeight {
+			out = append(out, opt)
+		}
+	}
+	if len(out) == 0 {
+		return []WatchQualityOption{orderedQualityOptions[0]}
+	}
+	return out
+}
+
+func clampQualityForSource(requested string, sourceTierHeight int) string {
+	qKey, prof := resolveQualityProfile(requested)
+	if sourceTierHeight <= 0 || prof.MaxHeight <= sourceTierHeight {
+		return qKey
+	}
+	isHigh := strings.HasSuffix(qKey, "_high")
+	if sourceTierHeight >= 1440 {
+		if isHigh {
+			return "1440p_high"
+		}
+		return "1440p"
+	}
+	if sourceTierHeight >= 1080 {
+		if isHigh {
+			return "1080p_high"
+		}
+		return "1080p"
+	}
+	if sourceTierHeight >= 720 {
+		if isHigh {
+			return "720p_high"
+		}
+		return "720p"
+	}
+	return "480p"
 }
 
 type WatchStreamOption struct {
@@ -107,6 +191,7 @@ type WatchItemPlaybackMeta struct {
 	Thumbnail       string
 	Overview        string
 	MediaSourceID   string
+	SourceMaxHeight int
 	AudioStreams    []WatchStreamOption
 	SubtitleStreams []WatchStreamOption
 }
@@ -856,6 +941,8 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 				DisplayTitle         string `json:"DisplayTitle"`
 				Title                string `json:"Title"`
 				Codec                string `json:"Codec"`
+				Width                int    `json:"Width"`
+				Height               int    `json:"Height"`
 				IsTextSubtitleStream bool   `json:"IsTextSubtitleStream"`
 			} `json:"MediaStreams"`
 		} `json:"MediaSources"`
@@ -915,7 +1002,12 @@ func (c *JellyfinClient) GetItemPlaybackMeta(ctx context.Context, itemID string)
 				Language: strings.ToLower(strings.TrimSpace(st.Language)),
 				Codec:    codecLower,
 			}
-			if strings.EqualFold(st.Type, "Audio") {
+			if strings.EqualFold(st.Type, "Video") {
+				tier := effectiveSourceTierHeight(st.Width, st.Height)
+				if tier > meta.SourceMaxHeight {
+					meta.SourceMaxHeight = tier
+				}
+			} else if strings.EqualFold(st.Type, "Audio") {
 				meta.AudioStreams = append(meta.AudioStreams, opt)
 			} else if strings.EqualFold(st.Type, "Subtitle") {
 				opt.IsText = isTextSubtitleCodec(codecLower, st.IsTextSubtitleStream)

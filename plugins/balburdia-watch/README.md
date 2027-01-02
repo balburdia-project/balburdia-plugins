@@ -1,4 +1,4 @@
-# Balburdia Watch (`balburdia-watch`) v0.1.15
+# Balburdia Watch (`balburdia-watch`) v0.1.16
 
 Independent unofficial watch-party plugin for streaming movies, series, and anime from your own self-hosted Jellyfin server directly into a Balburdia voice channel, controlled from an interactive player card pinned to a text channel.
 
@@ -8,7 +8,7 @@ Independent unofficial watch-party plugin for streaming movies, series, and anim
 - Interactive catalog browser with in-app preview (poster, title, and synopsis) before starting playback.
 - Random playback button to start a random movie or the first episode of a random series or anime.
 - Live audio track and subtitle switching (local `libass` burn-in when supported, with automatic Jellyfin fallback).
-- Quality tiers from `480p` up to `2160p (4K High)` with automatic H.264 level selection (`4.1` up to 1080p, `5.0` for 1440p, `5.1` for 2160p) and no upscaling beyond the source resolution.
+- Quality tiers from `480p` up to `2160p (4K High)` with automatic H.264 level selection (`4.1` up to 1080p, `5.0` for 1440p, `5.1` for 2160p), automatic per-title resolution filtering via `quality_options` (widescreen-aware, e.g. `3840x1600` counts as 4K), and no upscaling beyond the source resolution.
 - Optional dedicated GPU hardware transcoding (`auto`, `nvenc`, `vaapi`, `qsv`) with automatic runtime fallback to CPU (`libx264`).
 
 ## Quality & Bitrate Profiles
