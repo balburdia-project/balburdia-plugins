@@ -15,6 +15,8 @@ Official plugin repository and Marketplace catalog for Balburdia.
 
 ```text
 balburdia-plugins/
+├── PLUGIN_DEVELOPMENT.md          # Complete plugin runtime & interactive_card v1 guide (EN)
+├── PLUGIN_DEVELOPMENT.pt-BR.md    # Complete plugin runtime & interactive_card v1 guide (PT-BR)
 ├── registry.json                  # Catalog read by the Balburdia Marketplace
 ├── plugins/
 │   ├── youtube-music/
@@ -55,3 +57,5 @@ Supported blocks (unknown types are ignored for forward compatibility):
 - `list`: structured item rows with optional thumbnail, subtitle, and action button.
 
 Text fields accept either a plain string or a bilingual object (`{ "pt": "...", "en": "..." }`).
+
+For full runtime contract details (environment variables, HTTP callbacks, security limits, and JSON examples), see **[PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)**.

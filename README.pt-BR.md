@@ -15,6 +15,8 @@ Repositório oficial de plugins e catálogo do Marketplace para o Balburdia.
 
 ```text
 balburdia-plugins/
+├── PLUGIN_DEVELOPMENT.md          # Guia completo de desenvolvimento e interactive_card v1 (EN)
+├── PLUGIN_DEVELOPMENT.pt-BR.md    # Guia completo de desenvolvimento e interactive_card v1 (PT-BR)
 ├── registry.json                  # Catálogo lido pelo Marketplace do Balburdia
 ├── plugins/
 │   ├── youtube-music/
@@ -55,3 +57,5 @@ Blocos suportados (tipos desconhecidos são ignorados para compatibilidade futur
 - `list`: lista de itens com miniatura, subtítulo e botão de ação opcional.
 
 Campos de texto aceitam string simples ou objeto bilíngue (`{ "pt": "...", "en": "..." }`).
+
+Para o contrato completo de execução (variáveis de ambiente, callbacks HTTP, limites de segurança e exemplo JSON), veja **[PLUGIN_DEVELOPMENT.pt-BR.md](PLUGIN_DEVELOPMENT.pt-BR.md)**.
